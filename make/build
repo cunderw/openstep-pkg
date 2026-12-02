@@ -5,7 +5,13 @@ set -e
 DESTDIR=$1
 VERSION=$2
 PATH=/usr/local/bin:$PATH
-CC=/usr/local/bin/gcc-4.2
+# gcc42 needs gnumake to build, so bootstrap make with the stock
+# compiler when GCC 4.2 is not yet installed.
+if [ -x /usr/local/bin/gcc-4.2 ]; then
+    CC=/usr/local/bin/gcc-4.2
+else
+    CC=/bin/cc
+fi
 GREP=/usr/local/bin/grep
 EGREP='/usr/local/bin/grep -E'
 AWK=/usr/local/bin/gawk
