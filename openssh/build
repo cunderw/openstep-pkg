@@ -7,11 +7,13 @@ VERSION=$2
 PATH=/usr/local/bin:/usr/ucb:/bin:/usr/bin:$PATH
 CC=/bin/cc
 AWK=/usr/local/bin/gawk
+GREP=/bin/grep
+EGREP=/usr/bin/egrep
 CPPFLAGS=-I/usr/local/include
 LDFLAGS=-L/usr/local/lib
 PATCHFILE="openssh-$VERSION-openstep.patch"
 
-export DESTDIR VERSION PATH CC AWK CPPFLAGS LDFLAGS
+export DESTDIR VERSION PATH CC AWK GREP EGREP CPPFLAGS LDFLAGS
 . "$PKG_BUILD_HELPERS"
 
 patch -p1 < "$PATCHFILE"
