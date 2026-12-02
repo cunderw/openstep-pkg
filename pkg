@@ -406,7 +406,10 @@ pkg_tar() (
     PATH=${LOCAL_ROOT:-/usr/local}/bin:$PATH
     export PATH
     if [ -x "${LOCAL_ROOT:-/usr/local}/bin/gnutar" ]; then
-        "${LOCAL_ROOT:-/usr/local}/bin/gnutar" "$@"
+        # Source archives can carry uids above OPENSTEP's 16-bit uid_t
+        # (less 710 has 197609); GNU tar 1.15.1 then fails as root.
+        # The stock GNU tar 1.12 has no --no-same-owner option.
+        "${LOCAL_ROOT:-/usr/local}/bin/gnutar" --no-same-owner "$@"
     else
         gnutar "$@"
     fi
