@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+DESTDIR=$1
+VERSION=$2
+PATH=/usr/local/bin:$PATH
+CC=/usr/local/bin/gcc-4.2
+. "$PKG_BUILD_HELPERS"
+
+patch -p1 < "htop-$VERSION-openstep.patch"
+# The release ships .c files newer than the .h files that MakeHeader.py
+# makes from them.  The guest has no Python, so keep the shipped headers.
+find . -name '*.h' -exec touch {} \;
+src=`pwd`
+
+# openstep-compat.c supplies the C99 and POSIX functions that libsys lacks,
+# and openstep/ the missing headers.  Every compile and link test sees them.
+# _POSIX_SOURCE and _NEXT_SOURCE expose both interface sets in the native
+# headers.
+CPPFLAGS="-D_POSIX_SOURCE -D_NEXT_SOURCE -I$src/openstep"
+CPPFLAGS="$CPPFLAGS -I/usr/local/include/ncurses -I/usr/local/include"
+CPPFLAGS="$CPPFLAGS -I/NextDeveloper/Headers/bsd"
+$CC -O2 -std=gnu99 $CPPFLAGS -c openstep-compat.c -o openstep-compat.o
+CFLAGS="-O2 -std=gnu99 -include $src/openstep-compat.h"
+LDFLAGS=-L/usr/local/lib
+LIBS="$src/openstep-compat.o"
+GREP=/usr/local/bin/grep
+EGREP=/usr/local/bin/egrep
+AWK=/usr/local/bin/gawk
+CONFIG_SHELL=/usr/local/bin/ksh
+export CC CFLAGS CPPFLAGS LDFLAGS LIBS GREP EGREP AWK CONFIG_SHELL
+
+# OPENSTEP has no /proc, so configure selects the "unsupported" platform:
+# the header meters draw, but the process list stays empty.
+run_configure --prefix=/usr/local \
+    --build=i386-next-openstep4 --host=i386-next-openstep4 \
+    --disable-unicode --disable-dependency-tracking
+gnumake
+gnumake install DESTDIR="$DESTDIR"
