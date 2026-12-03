@@ -59,4 +59,9 @@ cd ../bundled
 "$GIT" merge --ff-only FETCH_HEAD
 test "`tail -1 file`" = push
 "$GIT" fsck --full
+# bash 3.2 here has no =~, so the completion file must parse without it.
+comp=${LOCAL_ROOT-/usr/local}/share/bash-completion/completions/git
+if [ -x /usr/local/bin/bash ] && [ -f "$comp" ]; then
+    /usr/local/bin/bash -n "$comp"
+fi
 echo 'Git OPENSTEP functional tests passed'

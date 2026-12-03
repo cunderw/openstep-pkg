@@ -769,3 +769,24 @@
  	{
  		printf '%s' "$QUOTED_OUTPUT: "
  		printf '%s\n' "$SOURCE_DIR"/Documentation/*config.adoc \
+--- a/contrib/completion/git-completion.bash
++++ b/contrib/completion/git-completion.bash
+@@ -3304,8 +3304,7 @@
+ 	# Get the directory of the current token; this differs from dirname
+ 	# in that it keeps up to the final trailing slash.  If no slash found
+ 	# that's fine too.
+-	[[ "$cur" =~ .*/ ]]
+-	_tmp_dir=$BASH_REMATCH
++	case $cur in */*) _tmp_dir=${cur%/*}/ ;; *) _tmp_dir= ;; esac
+ 
+ 	# Find possible directory completions, adding trailing '/' characters,
+ 	# de-quoting, and handling unusual characters.
+@@ -3318,7 +3317,7 @@
+ 		fi
+ 	done < <(__git ls-tree -z -d --name-only HEAD $_tmp_dir)
+ 
+-	if [[ $_found == 0 ]] && [[ "$cur" =~ /$ ]]; then
++	if [[ $_found == 0 ]] && [[ "$cur" == */ ]]; then
+ 		# No possible further completions any deeper, so assume we're at
+ 		# a leaf directory and just consider it complete
+ 		__gitcomp_direct_append "$cur "
