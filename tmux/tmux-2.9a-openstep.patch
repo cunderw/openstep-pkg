@@ -1,3 +1,42 @@
+--- a/cmd-find.c
++++ b/cmd-find.c
+@@ -81,7 +81,7 @@
+ {
+ 	struct environ_entry	*envent;
+ 	char			 tmp[256];
+-	long long		 pid;
++	long			 pid;
+ 	u_int			 session;
+ 	struct session		*s;
+ 
+@@ -89,7 +89,7 @@
+ 	if (envent == NULL)
+ 		return (NULL);
+ 
+-	if (sscanf(envent->value, "%255[^,],%lld,%d", tmp, &pid, &session) != 3)
++	if (sscanf(envent->value, "%255[^,],%ld,%d", tmp, &pid, &session) != 3)
+ 		return (NULL);
+ 	if (pid != getpid())
+ 		return (NULL);
+--- a/colour.c
++++ b/colour.c
+@@ -170,14 +170,14 @@
+ 	const char	*errstr;
+ 	const char	*cp;
+ 	int		 n;
+-	u_char		 r, g, b;
++	u_int		 r, g, b;
+ 
+ 	if (*s == '#' && strlen(s) == 7) {
+ 		for (cp = s + 1; isxdigit((u_char) *cp); cp++)
+ 			;
+ 		if (*cp != '\0')
+ 			return (-1);
+-		n = sscanf(s + 1, "%2hhx%2hhx%2hhx", &r, &g, &b);
++		n = sscanf(s + 1, "%2x%2x%2x", &r, &g, &b);
+ 		if (n != 3)
+ 			return (-1);
+ 		return (colour_join_rgb(r, g, b));
 --- a/compat.h
 +++ b/compat.h
 @@ -25,6 +25,10 @@
@@ -1435,7 +1474,7 @@
  		AC_MSG_RESULT(unknown)
 --- /dev/null
 +++ b/osdep-openstep.c
-@@ -0,0 +1,858 @@
+@@ -0,0 +1,868 @@
 +/*
 + * OPENSTEP 4.2 platform layer for tmux.
 + *
@@ -1656,6 +1695,7 @@
 +getcwd(char *buf, size_t size)
 +{
 +	char	path[MAXPATHLEN];
++	int	owned = 0;
 +
 +	if (getwd(path) == NULL) {
 +		errno = EACCES;
@@ -1666,8 +1706,11 @@
 +			size = strlen(path) + 1;
 +		if ((buf = malloc(size)) == NULL)
 +			return (NULL);
++		owned = 1;
 +	}
 +	if (strlen(path) >= size) {
++		if (owned)
++			free(buf);
 +		errno = ERANGE;
 +		return (NULL);
 +	}
@@ -2128,15 +2171,21 @@
 +				first = *p++;
 +				if (first == '\0')
 +					return (FNM_NOMATCH);
-+				if (first == '\\' && !(flags & FNM_NOESCAPE))
++				if (first == '\\' && !(flags & FNM_NOESCAPE)) {
 +					first = *p++;
++					if (first == '\0')
++						return (FNM_NOMATCH);
++				}
 +				last = first;
 +				if (p[0] == '-' && p[1] != ']' && p[1] != '\0') {
 +					last = p[1];
 +					p += 2;
 +					if (last == '\\' &&
-+					    !(flags & FNM_NOESCAPE))
++					    !(flags & FNM_NOESCAPE)) {
 +						last = *p++;
++						if (last == '\0')
++							return (FNM_NOMATCH);
++					}
 +				}
 +				if (*string >= first && *string <= last)
 +					match = 1;

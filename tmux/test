@@ -129,6 +129,112 @@ until "$tmux" -S "$work/sock" capture-pane -p -t pkgtest > "$work/pane.out" &&
 done
 "$tmux" -S "$work/sock" display-message -p -t pkgtest '#{client_termname} #{client_utf8} #{pane_tty}'
 
+# The checks below record each failure and go on, so that one run shows all.
+bad=
+# panewait PATTERN SECONDS: wait until a pane line matches PATTERN.
+panewait() {
+    i=0
+    until "$tmux" -S "$work/sock" capture-pane -p -t pkgtest > "$work/pane.out" &&
+        egrep "$1" "$work/pane.out" > /dev/null; do
+        i=`expr $i + 1`
+        if [ $i -gt $2 ]; then return 1; fi
+        sleep 1
+    done
+}
+keys() {
+    "$tmux" -S "$work/sock" send-keys -t pkgtest "$@"
+}
+
+# The pane shell has the pane as its controlling terminal.  The pane echoes
+# the typed line, so only a line that is the marker alone counts.
+keys 'echo CTTYOK >/dev/tty' Enter
+if ! panewait '^CTTYOK$' 20; then
+    cat "$work/pane.out" >&2; echo "tmux test: /dev/tty failed in the pane" >&2
+    bad="$bad ctty"
+fi
+
+# C-c interrupts the foreground command.  The shell then runs the next line
+# long before the sleep could end by itself.
+keys 'sleep 60; echo AFTER' Enter
+sleep 3
+keys C-c
+keys 'echo INTROK' Enter
+if panewait '^INTROK$' 20; then
+    if ps ax | egrep '[s]leep 60' > /dev/null; then
+        echo "tmux test: sleep 60 still runs after C-c" >&2
+        bad="$bad intr"
+    fi
+    if egrep '^AFTER$' "$work/pane.out" > /dev/null; then
+        echo 'C-c: the shell ran the rest of the line (AFTER)'
+    else
+        echo 'C-c: the shell dropped the rest of the line (no AFTER)'
+    fi
+else
+    cat "$work/pane.out" >&2; echo "tmux test: C-c did not interrupt the pane" >&2
+    bad="$bad intr"
+fi
+
+# A "#rrggbb" colour goes through sscanf.
+if "$tmux" -S "$work/sock" set -g status-style 'bg=#102030'; then
+    style=`"$tmux" -S "$work/sock" show -gv status-style`
+else
+    style=
+fi
+echo "status-style: $style"
+if [ "$style" != 'bg=#102030' ]; then
+    echo "tmux test: #rrggbb colour failed" >&2
+    bad="$bad colour"
+fi
+
+# A client outside any pane takes its session from TMUX, which sscanf reads.
+# Each session must be found by its TMUX value; the fallback picks only one.
+"$tmux" -S "$work/sock" new-session -d -s other
+spid=`"$tmux" -S "$work/sock" display-message -p -t pkgtest '#{pid}'`
+for s in pkgtest other; do
+    sid=`"$tmux" -S "$work/sock" display-message -p -t $s '#{session_id}'`
+    sid=`echo "$sid" | sed 's/^[$]//'`
+    got=`TMUX="$work/sock,$spid,$sid" "$tmux" -S "$work/sock" display-message -p '#{session_name}'`
+    echo "TMUX session $sid: $got"
+    if [ "$got" != "$s" ]; then
+        echo "tmux test: TMUX lookup of $s failed" >&2
+        bad="$bad TMUX"
+    fi
+done
+"$tmux" -S "$work/sock" kill-session -t other
+
+# The server reaps a dead pane and keeps its exit status.
+"$tmux" -S "$work/sock" set -g remain-on-exit on
+pane=`"$tmux" -S "$work/sock" new-window -d -P -F '#{pane_id}' -t pkgtest: 'exit 3'`
+i=0
+until dead=`"$tmux" -S "$work/sock" display-message -p -t "$pane" '#{pane_dead} #{pane_dead_status}'` &&
+    [ "$dead" = '1 3' ]; do
+    i=`expr $i + 1`
+    if [ $i -gt 20 ]; then
+        echo "tmux test: pane $pane not reaped, dead and status: $dead" >&2
+        bad="$bad reap"
+        break
+    fi
+    sleep 1
+done
+"$tmux" -S "$work/sock" kill-pane -t "$pane"
+"$tmux" -S "$work/sock" set -g remain-on-exit off
+
+# A pattern that ends in an escape inside a bracket matches nothing, and the
+# server still answers.
+if "$tmux" -S "$work/sock" has-session -t '[a\' 2>/dev/null; then
+    echo "tmux test: pattern [a\\ matched a session" >&2
+    bad="$bad fnmatch"
+fi
+if ! "$tmux" -S "$work/sock" has-session -t pkgtest; then
+    echo "tmux test: no server after the pattern check" >&2
+    bad="$bad fnmatch"
+fi
+
+if [ -n "$bad" ]; then
+    echo "tmux test: failed:$bad" >&2
+    exit 1
+fi
+
 "$tmux" -S "$work/sock" detach-client -s pkgtest
 wait $client
 "$tmux" -S "$work/sock" kill-server
@@ -137,4 +243,4 @@ wait $client
 "$LOCAL_ROOT/bin/gawk" 'BEGIN { RS = "\001" }
     index($0, sprintf("%c[", 27)) && index($0, "[pkgtest]") && index($0, "[detached") { ok = 1 }
     END { exit !ok }' "$work/attach.out"
-echo 'tmux session, ls, pane shell, UTF-8, attach drawing and detach tests passed'
+echo 'tmux session, ls, pane shell, UTF-8, controlling tty, C-c, #rrggbb, TMUX, pane reap, pattern, attach drawing and detach tests passed'
