@@ -771,7 +771,7 @@
  		printf '%s\n' "$SOURCE_DIR"/Documentation/*config.adoc \
 --- a/contrib/completion/git-completion.bash
 +++ b/contrib/completion/git-completion.bash
-@@ -3304,8 +3304,7 @@
+@@ -3304,21 +3304,21 @@
  	# Get the directory of the current token; this differs from dirname
  	# in that it keeps up to the final trailing slash.  If no slash found
  	# that's fine too.
@@ -781,9 +781,17 @@
  
  	# Find possible directory completions, adding trailing '/' characters,
  	# de-quoting, and handling unusual characters.
-@@ -3318,7 +3317,7 @@
+-	while IFS= read -r -d $'\0' c ; do
++	while IFS= read -r c ; do
++		[[ -n $c ]] || continue
+ 		# If there are directory completions, find ones that start
+ 		# with "$cur", the current token, and put those in COMPREPLY
+ 		if [[ $c == "$cur"* ]]; then
+ 			COMPREPLY+=("$c/")
+ 			_found=1
  		fi
- 	done < <(__git ls-tree -z -d --name-only HEAD $_tmp_dir)
+-	done < <(__git ls-tree -z -d --name-only HEAD $_tmp_dir)
++	done <<< "$(__git ls-tree -d --name-only HEAD $_tmp_dir)"
  
 -	if [[ $_found == 0 ]] && [[ "$cur" =~ /$ ]]; then
 +	if [[ $_found == 0 ]] && [[ "$cur" == */ ]]; then
