@@ -1,0 +1,62 @@
+#!/bin/sh
+# Offline test: a local OpenSSL server with a self-signed certificate for
+# "localhost".  ircII must connect when it trusts that certificate, and it
+# must refuse the connection when the host name or the CA does not match.
+set -e
+IRC="$LOCAL_ROOT/bin/irc"
+OPENSSL="$LOCAL_ROOT/bin/openssl"
+PORT=16697
+work=${TMPDIR-/tmp}/ircii-pkg-test-$$
+server=
+mkdir "$work"
+trap '[ -z "$server" ] || kill $server 2>/dev/null || :; rm -rf "$work"' 0
+trap 'exit 1' 1 2 3 15
+
+version=`"$IRC" -v`
+echo "$version"
+case "$version" in
+    "ircII version "*) : ;;
+    *) echo "ircii test: no version output" >&2; exit 1 ;;
+esac
+
+# The OpenSSL package installs no openssl.cnf.  req needs this much.
+printf '[req]\ndistinguished_name = dn\n[dn]\n' > "$work/req.cnf"
+"$OPENSSL" req -config "$work/req.cnf" -x509 -newkey ec \
+    -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -days 2 \
+    -keyout "$work/key.pem" -out "$work/cert.pem" 2> "$work/req.err" || {
+    cat "$work/req.err" >&2; exit 1; }
+echo "SET SSL_CA_FILE $work/cert.pem" > "$work/trust.rc"
+echo "SET SSL_CA_FILE $work/missing.pem" > "$work/none.rc"
+(sleep 120) | "$OPENSSL" s_server -accept $PORT -cert "$work/cert.pem" \
+    -key "$work/key.pem" -quiet > "$work/server.out" 2>&1 &
+server=$!
+sleep 5
+
+# run OUT SERVER RCFILE: run ircII in dumb mode, quit after 8 seconds.
+run() {
+    ( sleep 8; echo /quit; sleep 2 ) |
+        HOME=$work "$IRC" -d -b -l "$3" pkgtest "$2" > "$1" 2>&1 || :
+    cat "$1"
+}
+
+bad=
+run "$work/ok.out" SSLIRC/localhost:$PORT "$work/trust.rc"
+if ! grep 'Connected to SSL successfully' "$work/ok.out" > /dev/null; then
+    echo "ircii test: trusted TLS connection failed" >&2
+    bad="$bad trusted"
+fi
+run "$work/host.out" SSLIRC/127.0.0.1:$PORT "$work/trust.rc"
+if ! grep 'certificate verify failed' "$work/host.out" > /dev/null; then
+    echo "ircii test: a wrong host name was accepted" >&2
+    bad="$bad hostname"
+fi
+run "$work/ca.out" SSLIRC/localhost:$PORT "$work/none.rc"
+if ! grep 'certificate verify failed' "$work/ca.out" > /dev/null; then
+    echo "ircii test: an untrusted certificate was accepted" >&2
+    bad="$bad ca"
+fi
+if [ -n "$bad" ]; then
+    echo "ircii test: failed:$bad" >&2
+    exit 1
+fi
+echo 'ircii version, trusted TLS, host name check and CA check tests passed'

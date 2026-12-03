@@ -1,0 +1,1378 @@
+diff -ruN a/Makefile.in b/Makefile.in
+--- a/Makefile.in	2026-01-16 03:18:42
++++ b/Makefile.in	2026-12-03 16:03:21
+@@ -260,6 +260,7 @@
+ 
+ OBJECTS = \
+ 	alias.o \
++	openstep-compat.o \
+ 	crypt.o ctcp.o \
+ 	dcc.o debug.o \
+ 	edit.o exec.o \
+@@ -282,6 +283,7 @@
+ 
+ SOURCES = \
+ 	alias.c \
++	openstep-compat.c \
+ 	crypt.c ctcp.c \
+ 	dcc.c debug.c \
+ 	edit.c exec.c \
+@@ -302,14 +304,14 @@
+ 	vars.c \
+ 	whois.c window.c
+ 
+-IRCIO_OBJECTS = ircio.o newio.o ircsig.o
++IRCIO_OBJECTS = ircio.o newio.o ircsig.o openstep-compat.o
+ IRCIO_SOURCES = ircio.c
+ 
+-WSERV_OBJECTS = wserv.o wterm.o ircsig.o
++WSERV_OBJECTS = wserv.o wterm.o ircsig.o openstep-compat.o
+ WSERV_SOURCES = wserv.c wterm.c
+ 
+ IRCFLUSH_SOURCES = ircflush.c
+-IRCFLUSH_OBJECTS = ircflush.o ircsig.o
++IRCFLUSH_OBJECTS = ircflush.o ircsig.o openstep-compat.o
+ 
+ INCLUDES = -I. -I$(incdir)
+ 
+diff -ruN a/openstep/openstep-compat.h b/openstep/openstep-compat.h
+--- a/openstep/openstep-compat.h	1969-12-31 18:00:00
++++ b/openstep/openstep-compat.h	2026-12-03 16:11:44
+@@ -0,0 +1,69 @@
++/* OPENSTEP 4.2 has no getaddrinfo, getnameinfo, snprintf, vsnprintf,
++   strdup, getpgid, getcwd, uname or waitpid.  source/openstep-compat.c supplies them, and the
++   POSIX signal and terminal functions that libsys lacks.
++   The build includes this file in every unit with -include. */
++#ifndef OPENSTEP_COMPAT_H
++#define OPENSTEP_COMPAT_H
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <netdb.h>
++#include <stdarg.h>
++#include <stddef.h>
++
++struct addrinfo {
++	int	ai_flags;
++	int	ai_family;
++	int	ai_socktype;
++	int	ai_protocol;
++	unsigned int ai_addrlen;
++	char	*ai_canonname;
++	struct sockaddr *ai_addr;
++	struct addrinfo *ai_next;
++};
++
++#define AI_PASSIVE	1
++#define AI_CANONNAME	2
++#define AI_NUMERICHOST	4
++#define AI_NUMERICSERV	8
++
++#define NI_MAXHOST	1025
++#define NI_MAXSERV	32
++#define NI_NOFQDN	1
++#define NI_NUMERICHOST	2
++#define NI_NAMEREQD	4
++#define NI_NUMERICSERV	8
++#define NI_DGRAM	16
++
++#define EAI_ADDRFAMILY	1
++#define EAI_AGAIN	2
++#define EAI_BADFLAGS	3
++#define EAI_FAIL	4
++#define EAI_FAMILY	5
++#define EAI_MEMORY	6
++#define EAI_NODATA	7
++#define EAI_NONAME	8
++#define EAI_SERVICE	9
++#define EAI_SOCKTYPE	10
++#define EAI_SYSTEM	11
++
++int	getaddrinfo(const char *, const char *, const struct addrinfo *,
++		    struct addrinfo **);
++void	freeaddrinfo(struct addrinfo *);
++int	getnameinfo(const struct sockaddr *, unsigned int, char *, size_t,
++		    char *, size_t, int);
++const char *gai_strerror(int);
++int	snprintf(char *, size_t, const char *, ...);
++char	*strdup(const char *);
++pid_t	getpgid(pid_t);
++/* The 4.3BSD value of TIOCNOTTY, _IO('t', 113).  _POSIX_SOURCE hides it. */
++#ifndef TIOCNOTTY
++#define TIOCNOTTY	0x20007471
++#endif
++/* _POSIX_SOURCE hides SA_RESTART too.  ircsig.c and the sigaction shim
++   read it. */
++#ifndef SA_RESTART
++#define SA_RESTART	0x0002
++#endif
++int	vsnprintf(char *, size_t, const char *, va_list);
++#endif
+diff -ruN a/openstep/stdint.h b/openstep/stdint.h
+--- a/openstep/stdint.h	1969-12-31 18:00:00
++++ b/openstep/stdint.h	2026-12-03 16:17:27
+@@ -0,0 +1,19 @@
++/* OPENSTEP has no stdint.h.  These types match its ILP32 i386 ABI. */
++#ifndef OPENSTEP_STDINT_H
++#define OPENSTEP_STDINT_H
++typedef signed char		int8_t;
++typedef unsigned char		uint8_t;
++typedef short			int16_t;
++typedef unsigned short		uint16_t;
++typedef int			int32_t;
++typedef unsigned int		uint32_t;
++typedef long long		int64_t;
++typedef unsigned long long	uint64_t;
++typedef long			intptr_t;
++typedef unsigned long		uintptr_t;
++typedef long long		intmax_t;
++typedef unsigned long long	uintmax_t;
++#define INT32_MAX	2147483647
++#define UINT32_MAX	4294967295U
++#define SIZE_MAX	UINT32_MAX
++#endif
+diff -ruN a/source/openstep-compat.c b/source/openstep-compat.c
+--- a/source/openstep-compat.c	1969-12-31 18:00:00
++++ b/source/openstep-compat.c	2026-12-03 16:15:27
+@@ -0,0 +1,332 @@
++/*
++ * openstep-compat.c: functions that the OPENSTEP 4.2 libsys (a 4.3BSD C
++ * library) does not have.  IPv4-only getaddrinfo and getnameinfo use
++ * gethostbyname, gethostbyaddr and getservbyname.  strdup, getpgid,
++ * getcwd, uname and waitpid wrap the BSD calls.  The POSIX signal and
++ * terminal functions and the bounded snprintf (openstep-printf.c) come
++ * from the tmux port in openstep-pkg.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <signal.h>
++#include <termios.h>
++#include <sys/ioctl.h>
++#include <sys/param.h>
++#include <sys/utsname.h>
++#include <sys/wait.h>
++#include <arpa/inet.h>
++#include "openstep-compat.h"
++
++/* libsys has the BSD getpgrp(pid); unistd.h declares the POSIX one. */
++int	openstep_getpgrp(int) __asm__("_getpgrp");
++int	ioctl(int, unsigned long, ...);
++char	*getwd(char *);
++int	gethostname(char *, int);
++int	wait4(int, union wait *, int, struct rusage *);
++
++char *
++strdup(const char *s)
++{
++	size_t	n = strlen(s) + 1;
++	char	*copy;
++
++	if ((copy = malloc(n)) != NULL)
++		memcpy(copy, s, n);
++	return copy;
++}
++
++pid_t
++getpgid(pid_t pid)
++{
++	return openstep_getpgrp(pid);
++}
++
++char *
++getcwd(char *buf, size_t size)
++{
++	char	path[MAXPATHLEN];
++	int	owned = 0;
++
++	if (getwd(path) == NULL) {
++		errno = EACCES;
++		return NULL;
++	}
++	if (buf == NULL) {
++		if (size == 0)
++			size = strlen(path) + 1;
++		if ((buf = malloc(size)) == NULL)
++			return NULL;
++		owned = 1;
++	}
++	if (strlen(path) >= size) {
++		if (owned)
++			free(buf);
++		errno = ERANGE;
++		return NULL;
++	}
++	return strcpy(buf, path);
++}
++
++int
++uname(struct utsname *name)
++{
++	memset(name, 0, sizeof *name);
++	strcpy(name->sysname, "OPENSTEP");
++	if (gethostname(name->nodename, sizeof name->nodename - 1) != 0)
++		strcpy(name->nodename, "localhost");
++	strcpy(name->release, "4.2");
++	strcpy(name->version, "4.2");
++	strcpy(name->machine, "i386");
++	return 0;
++}
++
++pid_t
++waitpid(pid_t pid, int *status, int options)
++{
++	if (pid == -1)
++		pid = 0;
++	return wait4(pid, (union wait *)status, options, NULL);
++}
++
++int
++sigemptyset(sigset_t *set)
++{
++	*set = 0;
++	return 0;
++}
++
++int
++sigaddset(sigset_t *set, int sig)
++{
++	if (sig <= 0 || sig >= 32) {
++		errno = EINVAL;
++		return -1;
++	}
++	*set |= sigmask(sig);
++	return 0;
++}
++
++int
++sigprocmask(int how, const sigset_t *set, sigset_t *old)
++{
++	int	previous;
++
++	if (set == NULL)
++		previous = sigblock(0);
++	else {
++		switch (how) {
++		case SIG_BLOCK:
++			previous = sigblock(*set);
++			break;
++		case SIG_UNBLOCK:
++			previous = sigblock(0);
++			sigsetmask(previous & ~*set);
++			break;
++		case SIG_SETMASK:
++			previous = sigsetmask(*set);
++			break;
++		default:
++			errno = EINVAL;
++			return -1;
++		}
++	}
++	if (old != NULL)
++		*old = previous;
++	return 0;
++}
++
++/* Only SA_RESTART has a meaning here.  Without it, a signal interrupts
++   a system call (SV_INTERRUPT). */
++int
++sigaction(int sig, const struct sigaction *act, struct sigaction *old)
++{
++	struct sigvec	vec, prev;
++
++	if (act != NULL) {
++		vec.sv_handler = act->sa_handler;
++		vec.sv_mask = act->sa_mask;
++		vec.sv_flags = (act->sa_flags & SA_RESTART) ? 0 : SV_INTERRUPT;
++	}
++	if (sigvec(sig, act != NULL ? &vec : NULL,
++	    old != NULL ? &prev : NULL) != 0)
++		return -1;
++	if (old != NULL) {
++		old->sa_handler = prev.sv_handler;
++		old->sa_mask = prev.sv_mask;
++		old->sa_flags = (prev.sv_flags & SV_INTERRUPT) ? 0 : SA_RESTART;
++	}
++	return 0;
++}
++
++/* The kernel has the termios ioctls; libsys has no wrappers. */
++int
++tcgetattr(int fd, struct termios *tio)
++{
++	return ioctl(fd, TIOCGETA, tio);
++}
++
++int
++tcsetattr(int fd, int action, const struct termios *tio)
++{
++	struct termios	copy = *tio;
++	unsigned long	request;
++
++	switch (action) {
++	case TCSANOW:
++		request = TIOCSETA;
++		break;
++	case TCSADRAIN:
++		request = TIOCSETAW;
++		break;
++	case TCSAFLUSH:
++		request = TIOCSETAF;
++		break;
++	default:
++		errno = EINVAL;
++		return -1;
++	}
++	return ioctl(fd, request, &copy);
++}
++
++static struct addrinfo *
++new_ai(const struct addrinfo *hints, struct in_addr addr, int port)
++{
++	struct addrinfo *ai;
++	struct sockaddr_in *sin;
++
++	ai = calloc(1, sizeof *ai + sizeof *sin);
++	if (ai == NULL)
++		return NULL;
++	sin = (struct sockaddr_in *)(ai + 1);
++	sin->sin_family = AF_INET;
++	sin->sin_port = port;
++	sin->sin_addr = addr;
++	ai->ai_family = AF_INET;
++	ai->ai_socktype = hints && hints->ai_socktype ? hints->ai_socktype :
++	    SOCK_STREAM;
++	ai->ai_protocol = hints ? hints->ai_protocol : 0;
++	ai->ai_addrlen = sizeof *sin;
++	ai->ai_addr = (struct sockaddr *)sin;
++	return ai;
++}
++
++int
++getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints,
++	    struct addrinfo **res)
++{
++	struct addrinfo *head = NULL, **tail = &head, *ai;
++	struct hostent *hp;
++	struct servent *sp;
++	struct in_addr addr;
++	int port = 0, flags = hints ? hints->ai_flags : 0, i;
++	char *end;
++
++	*res = NULL;
++	if (hints && hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET)
++		return EAI_FAMILY;
++	if (serv && *serv) {
++		long n = strtol(serv, &end, 10);
++
++		if (*end == '\0' && n >= 0 && n < 65536)
++			port = htons((unsigned short)n);
++		else if (flags & AI_NUMERICSERV)
++			return EAI_NONAME;
++		else if ((sp = getservbyname(serv,
++		    hints && hints->ai_socktype == SOCK_DGRAM ? "udp" : "tcp")))
++			port = sp->s_port;
++		else
++			return EAI_SERVICE;
++	}
++	if (host == NULL || *host == '\0') {
++		addr.s_addr = htonl((flags & AI_PASSIVE) ? INADDR_ANY :
++		    INADDR_LOOPBACK);
++		if ((*res = new_ai(hints, addr, port)) == NULL)
++			return EAI_MEMORY;
++		return 0;
++	}
++	if ((addr.s_addr = inet_addr(host)) != (unsigned long)-1 ||
++	    strcmp(host, "255.255.255.255") == 0) {
++		if ((*res = new_ai(hints, addr, port)) == NULL)
++			return EAI_MEMORY;
++		return 0;
++	}
++	if (flags & AI_NUMERICHOST)
++		return EAI_NONAME;
++	hp = gethostbyname(host);
++	if (hp == NULL || hp->h_addrtype != AF_INET || hp->h_addr_list[0] == NULL)
++		return EAI_NONAME;
++	for (i = 0; hp->h_addr_list[i]; i++) {
++		memcpy(&addr, hp->h_addr_list[i], sizeof addr);
++		if ((ai = new_ai(hints, addr, port)) == NULL) {
++			freeaddrinfo(head);
++			return EAI_MEMORY;
++		}
++		*tail = ai;
++		tail = &ai->ai_next;
++	}
++	if (flags & AI_CANONNAME && head)
++		head->ai_canonname = strdup(hp->h_name);
++	*res = head;
++	return 0;
++}
++
++void
++freeaddrinfo(struct addrinfo *ai)
++{
++	struct addrinfo *next;
++
++	for (; ai; ai = next) {
++		next = ai->ai_next;
++		free(ai->ai_canonname);
++		free(ai);
++	}
++}
++
++int
++getnameinfo(const struct sockaddr *sa, unsigned int salen, char *host,
++	    size_t hostlen, char *serv, size_t servlen, int flags)
++{
++	const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
++	struct hostent *hp = NULL;
++	const char *name;
++
++	if (sa->sa_family != AF_INET || salen < sizeof *sin)
++		return EAI_FAMILY;
++	if (host && hostlen) {
++		if (!(flags & NI_NUMERICHOST))
++			hp = gethostbyaddr((char *)&sin->sin_addr,
++			    sizeof sin->sin_addr, AF_INET);
++		if (hp == NULL && (flags & NI_NAMEREQD))
++			return EAI_NONAME;
++		name = hp ? hp->h_name : inet_ntoa(sin->sin_addr);
++		if (strlen(name) >= hostlen)
++			return EAI_MEMORY;
++		strcpy(host, name);
++	}
++	if (serv && servlen) {
++		char buf[16];
++
++		sprintf(buf, "%u", (unsigned)ntohs(sin->sin_port));
++		if (strlen(buf) >= servlen)
++			return EAI_MEMORY;
++		strcpy(serv, buf);
++	}
++	return 0;
++}
++
++const char *
++gai_strerror(int e)
++{
++	switch (e) {
++	case EAI_FAMILY:	return "address family not supported";
++	case EAI_MEMORY:	return "out of memory";
++	case EAI_NONAME:	return "host or service not known";
++	case EAI_SERVICE:	return "service not known";
++	default:		return "name resolution failed";
++	}
++}
++
++/* Bounded C99 snprintf and vsnprintf. */
++#include "openstep-printf.c"
+diff -ruN a/source/openstep-printf.c b/source/openstep-printf.c
+--- a/source/openstep-printf.c	1969-12-31 18:00:00
++++ b/source/openstep-printf.c	2026-12-03 16:17:27
+@@ -0,0 +1,883 @@
++/* Bounded C99 vsnprintf for OPENSTEP, whose libc has none.
++   Adapted from OpenSSH 7.9p1 openbsd-compat/bsd-snprintf.c.
++   Taken from the tmux port in openstep-pkg.  Included by openstep-compat.c. */
++/*
++ * Copyright Patrick Powell 1995
++ * This code is based on code written by Patrick Powell (papowell@astart.com)
++ * It may be used for any purpose as long as this notice remains intact
++ * on all source code distributions
++ */
++
++/**************************************************************
++ * Original:
++ * Patrick Powell Tue Apr 11 09:48:21 PDT 1995
++ * A bombproof version of doprnt (dopr) included.
++ * Sigh.  This sort of thing is always nasty do deal with.  Note that
++ * the version here does not include floating point...
++ *
++ * snprintf() is used instead of sprintf() as it does limit checks
++ * for string length.  This covers a nasty loophole.
++ *
++ * The other functions are there to prevent NULL pointers from
++ * causing nast effects.
++ *
++ * More Recently:
++ *  Brandon Long <blong@fiction.net> 9/15/96 for mutt 0.43
++ *  This was ugly.  It is still ugly.  I opted out of floating point
++ *  numbers, but the formatter understands just about everything
++ *  from the normal C string format, at least as far as I can tell from
++ *  the Solaris 2.5 printf(3S) man page.
++ *
++ *  Brandon Long <blong@fiction.net> 10/22/97 for mutt 0.87.1
++ *    Ok, added some minimal floating point support, which means this
++ *    probably requires libm on most operating systems.  Don't yet
++ *    support the exponent (e,E) and sigfig (g,G).  Also, fmtint()
++ *    was pretty badly broken, it just wasn't being exercised in ways
++ *    which showed it, so that's been fixed.  Also, formatted the code
++ *    to mutt conventions, and removed dead code left over from the
++ *    original.  Also, there is now a builtin-test, just compile with:
++ *           gcc -DTEST_SNPRINTF -o snprintf snprintf.c -lm
++ *    and run snprintf for results.
++ * 
++ *  Thomas Roessler <roessler@guug.de> 01/27/98 for mutt 0.89i
++ *    The PGP code was using unsigned hexadecimal formats. 
++ *    Unfortunately, unsigned formats simply didn't work.
++ *
++ *  Michael Elkins <me@cs.hmc.edu> 03/05/98 for mutt 0.90.8
++ *    The original code assumed that both snprintf() and vsnprintf() were
++ *    missing.  Some systems only have snprintf() but not vsnprintf(), so
++ *    the code is now broken down under HAVE_SNPRINTF and HAVE_VSNPRINTF.
++ *
++ *  Andrew Tridgell (tridge@samba.org) Oct 1998
++ *    fixed handling of %.0f
++ *    added test for HAVE_LONG_DOUBLE
++ *
++ * tridge@samba.org, idra@samba.org, April 2001
++ *    got rid of fcvt code (twas buggy and made testing harder)
++ *    added C99 semantics
++ *
++ * date: 2002/12/19 19:56:31;  author: herb;  state: Exp;  lines: +2 -0
++ * actually print args for %g and %e
++ * 
++ * date: 2002/06/03 13:37:52;  author: jmcd;  state: Exp;  lines: +8 -0
++ * Since includes.h isn't included here, VA_COPY has to be defined here.  I don't
++ * see any include file that is guaranteed to be here, so I'm defining it
++ * locally.  Fixes AIX and Solaris builds.
++ * 
++ * date: 2002/06/03 03:07:24;  author: tridge;  state: Exp;  lines: +5 -13
++ * put the ifdef for HAVE_VA_COPY in one place rather than in lots of
++ * functions
++ * 
++ * date: 2002/05/17 14:51:22;  author: jmcd;  state: Exp;  lines: +21 -4
++ * Fix usage of va_list passed as an arg.  Use __va_copy before using it
++ * when it exists.
++ * 
++ * date: 2002/04/16 22:38:04;  author: idra;  state: Exp;  lines: +20 -14
++ * Fix incorrect zpadlen handling in fmtfp.
++ * Thanks to Ollie Oldham <ollie.oldham@metro-optix.com> for spotting it.
++ * few mods to make it easier to compile the tests.
++ * addedd the "Ollie" test to the floating point ones.
++ *
++ * Martin Pool (mbp@samba.org) April 2003
++ *    Remove NO_CONFIG_H so that the test case can be built within a source
++ *    tree with less trouble.
++ *    Remove unnecessary SAFE_FREE() definition.
++ *
++ * Martin Pool (mbp@samba.org) May 2003
++ *    Put in a prototype for dummy_snprintf() to quiet compiler warnings.
++ *
++ *    Move #endif to make sure VA_COPY, LDOUBLE, etc are defined even
++ *    if the C library has some snprintf functions already.
++ *
++ * Damien Miller (djm@mindrot.org) Jan 2007
++ *    Fix integer overflows in return value.
++ *    Make formatting quite a bit faster by inlining dopr_outch()
++ *
++ **************************************************************/
++
++#include <stdio.h>
++#include <sys/types.h>
++#include <stdint.h>
++#define HAVE_LONG_LONG 1
++#define SNPRINTF_CONST const
++#define VA_COPY(dest, src) ((dest) = (src))
++#undef HAVE_SNPRINTF
++#undef HAVE_VSNPRINTF
++
++#if defined(BROKEN_SNPRINTF)		/* For those with broken snprintf() */
++# undef HAVE_SNPRINTF
++# undef HAVE_VSNPRINTF
++#endif
++
++#if !defined(HAVE_SNPRINTF) || !defined(HAVE_VSNPRINTF)
++
++#include <ctype.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <limits.h>
++#include <errno.h>
++
++#ifdef HAVE_LONG_DOUBLE
++# define LDOUBLE long double
++#else
++# define LDOUBLE double
++#endif
++
++#ifdef HAVE_LONG_LONG
++# define LLONG long long
++#else
++# define LLONG long
++#endif
++
++/*
++ * dopr(): poor man's version of doprintf
++ */
++
++/* format read states */
++#define DP_S_DEFAULT 0
++#define DP_S_FLAGS   1
++#define DP_S_MIN     2
++#define DP_S_DOT     3
++#define DP_S_MAX     4
++#define DP_S_MOD     5
++#define DP_S_CONV    6
++#define DP_S_DONE    7
++
++/* format flags - Bits */
++#define DP_F_MINUS 	(1 << 0)
++#define DP_F_PLUS  	(1 << 1)
++#define DP_F_SPACE 	(1 << 2)
++#define DP_F_NUM   	(1 << 3)
++#define DP_F_ZERO  	(1 << 4)
++#define DP_F_UP    	(1 << 5)
++#define DP_F_UNSIGNED 	(1 << 6)
++
++/* Conversion Flags */
++#define DP_C_SHORT   1
++#define DP_C_LONG    2
++#define DP_C_LDOUBLE 3
++#define DP_C_LLONG   4
++#define DP_C_SIZE    5
++#define DP_C_INTMAX  6
++
++#define char_to_int(p) ((p)- '0')
++#ifndef MAX
++# define MAX(p,q) (((p) >= (q)) ? (p) : (q))
++#endif
++
++#define DOPR_OUTCH(buf, pos, buflen, thechar) \
++	do { \
++		if (pos + 1 >= INT_MAX) { \
++			errno = ERANGE; \
++			return -1; \
++		} \
++		if (pos < buflen) \
++			buf[pos] = thechar; \
++		(pos)++; \
++	} while (0)
++
++static int dopr(char *buffer, size_t maxlen, const char *format, 
++    va_list args_in);
++static int fmtstr(char *buffer, size_t *currlen, size_t maxlen,
++    char *value, int flags, int min, int max);
++static int fmtint(char *buffer, size_t *currlen, size_t maxlen,
++    intmax_t value, int base, int min, int max, int flags);
++static int fmtfp(char *buffer, size_t *currlen, size_t maxlen,
++    LDOUBLE fvalue, int min, int max, int flags);
++
++static int
++dopr(char *buffer, size_t maxlen, const char *format, va_list args_in)
++{
++	char ch;
++	intmax_t value;
++	LDOUBLE fvalue;
++	char *strvalue;
++	int min;
++	int max;
++	int state;
++	int flags;
++	int cflags;
++	size_t currlen;
++	va_list args;
++
++	VA_COPY(args, args_in);
++	
++	state = DP_S_DEFAULT;
++	currlen = flags = cflags = min = 0;
++	max = -1;
++	ch = *format++;
++	
++	while (state != DP_S_DONE) {
++		if (ch == '\0') 
++			state = DP_S_DONE;
++
++		switch(state) {
++		case DP_S_DEFAULT:
++			if (ch == '%') 
++				state = DP_S_FLAGS;
++			else
++				DOPR_OUTCH(buffer, currlen, maxlen, ch);
++			ch = *format++;
++			break;
++		case DP_S_FLAGS:
++			switch (ch) {
++			case '-':
++				flags |= DP_F_MINUS;
++				ch = *format++;
++				break;
++			case '+':
++				flags |= DP_F_PLUS;
++				ch = *format++;
++				break;
++			case ' ':
++				flags |= DP_F_SPACE;
++				ch = *format++;
++				break;
++			case '#':
++				flags |= DP_F_NUM;
++				ch = *format++;
++				break;
++			case '0':
++				flags |= DP_F_ZERO;
++				ch = *format++;
++				break;
++			default:
++				state = DP_S_MIN;
++				break;
++			}
++			break;
++		case DP_S_MIN:
++			if (isdigit((unsigned char)ch)) {
++				min = 10*min + char_to_int (ch);
++				ch = *format++;
++			} else if (ch == '*') {
++				min = va_arg (args, int);
++				ch = *format++;
++				state = DP_S_DOT;
++			} else {
++				state = DP_S_DOT;
++			}
++			break;
++		case DP_S_DOT:
++			if (ch == '.') {
++				state = DP_S_MAX;
++				ch = *format++;
++			} else { 
++				state = DP_S_MOD;
++			}
++			break;
++		case DP_S_MAX:
++			if (isdigit((unsigned char)ch)) {
++				if (max < 0)
++					max = 0;
++				max = 10*max + char_to_int (ch);
++				ch = *format++;
++			} else if (ch == '*') {
++				max = va_arg (args, int);
++				ch = *format++;
++				state = DP_S_MOD;
++			} else {
++				state = DP_S_MOD;
++			}
++			break;
++		case DP_S_MOD:
++			switch (ch) {
++			case 'h':
++				cflags = DP_C_SHORT;
++				ch = *format++;
++				break;
++			case 'j':
++				cflags = DP_C_INTMAX;
++				ch = *format++;
++				break;
++			case 'l':
++				cflags = DP_C_LONG;
++				ch = *format++;
++				if (ch == 'l') {	/* It's a long long */
++					cflags = DP_C_LLONG;
++					ch = *format++;
++				}
++				break;
++			case 'L':
++				cflags = DP_C_LDOUBLE;
++				ch = *format++;
++				break;
++			case 'z':
++				cflags = DP_C_SIZE;
++				ch = *format++;
++				break;
++			default:
++				break;
++			}
++			state = DP_S_CONV;
++			break;
++		case DP_S_CONV:
++			switch (ch) {
++			case 'd':
++			case 'i':
++				if (cflags == DP_C_SHORT) 
++					value = va_arg (args, int);
++				else if (cflags == DP_C_LONG)
++					value = va_arg (args, long int);
++				else if (cflags == DP_C_LLONG)
++					value = va_arg (args, LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, ssize_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, intmax_t);
++				else
++					value = va_arg (args, int);
++				if (fmtint(buffer, &currlen, maxlen,
++				    value, 10, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'o':
++				flags |= DP_F_UNSIGNED;
++				if (cflags == DP_C_SHORT)
++					value = va_arg (args, unsigned int);
++				else if (cflags == DP_C_LONG)
++					value = (LLONG)va_arg (args, unsigned long int);
++				else if (cflags == DP_C_LLONG)
++					value = (LLONG)va_arg (args, unsigned LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, size_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, uintmax_t);
++				else
++					value = (LLONG)va_arg (args, unsigned int);
++				if (fmtint(buffer, &currlen, maxlen, value,
++				    8, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'u':
++				flags |= DP_F_UNSIGNED;
++				if (cflags == DP_C_SHORT)
++					value = va_arg (args, unsigned int);
++				else if (cflags == DP_C_LONG)
++					value = (LLONG)va_arg (args, unsigned long int);
++				else if (cflags == DP_C_LLONG)
++					value = (LLONG)va_arg (args, unsigned LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, size_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, uintmax_t);
++				else
++					value = (LLONG)va_arg (args, unsigned int);
++				if (fmtint(buffer, &currlen, maxlen, value,
++				    10, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'X':
++				flags |= DP_F_UP;
++			case 'x':
++				flags |= DP_F_UNSIGNED;
++				if (cflags == DP_C_SHORT)
++					value = va_arg (args, unsigned int);
++				else if (cflags == DP_C_LONG)
++					value = (LLONG)va_arg (args, unsigned long int);
++				else if (cflags == DP_C_LLONG)
++					value = (LLONG)va_arg (args, unsigned LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, size_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, uintmax_t);
++				else
++					value = (LLONG)va_arg (args, unsigned int);
++				if (fmtint(buffer, &currlen, maxlen, value,
++				    16, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'f':
++				if (cflags == DP_C_LDOUBLE)
++					fvalue = va_arg (args, LDOUBLE);
++				else
++					fvalue = va_arg (args, double);
++				if (fmtfp(buffer, &currlen, maxlen, fvalue,
++				    min, max, flags) == -1)
++					return -1;
++				break;
++			case 'E':
++				flags |= DP_F_UP;
++			case 'e':
++				if (cflags == DP_C_LDOUBLE)
++					fvalue = va_arg (args, LDOUBLE);
++				else
++					fvalue = va_arg (args, double);
++				if (fmtfp(buffer, &currlen, maxlen, fvalue,
++				    min, max, flags) == -1)
++					return -1;
++				break;
++			case 'G':
++				flags |= DP_F_UP;
++			case 'g':
++				if (cflags == DP_C_LDOUBLE)
++					fvalue = va_arg (args, LDOUBLE);
++				else
++					fvalue = va_arg (args, double);
++				if (fmtfp(buffer, &currlen, maxlen, fvalue,
++				    min, max, flags) == -1)
++					return -1;
++				break;
++			case 'c':
++				DOPR_OUTCH(buffer, currlen, maxlen,
++				    va_arg (args, int));
++				break;
++			case 's':
++				strvalue = va_arg (args, char *);
++				if (!strvalue) strvalue = "(NULL)";
++				if (max == -1) {
++					max = strlen(strvalue);
++				}
++				if (min > 0 && max >= 0 && min > max) max = min;
++				if (fmtstr(buffer, &currlen, maxlen,
++				    strvalue, flags, min, max) == -1)
++					return -1;
++				break;
++			case 'p':
++				strvalue = va_arg (args, void *);
++				if (fmtint(buffer, &currlen, maxlen,
++				    (long) strvalue, 16, min, max, flags) == -1)
++					return -1;
++				break;
++#if we_dont_want_this_in_openssh
++			case 'n':
++				if (cflags == DP_C_SHORT) {
++					short int *num;
++					num = va_arg (args, short int *);
++					*num = currlen;
++				} else if (cflags == DP_C_LONG) {
++					long int *num;
++					num = va_arg (args, long int *);
++					*num = (long int)currlen;
++				} else if (cflags == DP_C_LLONG) {
++					LLONG *num;
++					num = va_arg (args, LLONG *);
++					*num = (LLONG)currlen;
++				} else if (cflags == DP_C_SIZE) {
++					ssize_t *num;
++					num = va_arg (args, ssize_t *);
++					*num = (ssize_t)currlen;
++				} else if (cflags == DP_C_INTMAX) {
++					intmax_t *num;
++					num = va_arg (args, intmax_t *);
++					*num = (intmax_t)currlen;
++				} else {
++					int *num;
++					num = va_arg (args, int *);
++					*num = currlen;
++				}
++				break;
++#endif
++			case '%':
++				DOPR_OUTCH(buffer, currlen, maxlen, ch);
++				break;
++			case 'w':
++				/* not supported yet, treat as next char */
++				ch = *format++;
++				break;
++			default:
++				/* Unknown, skip */
++				break;
++			}
++			ch = *format++;
++			state = DP_S_DEFAULT;
++			flags = cflags = min = 0;
++			max = -1;
++			break;
++		case DP_S_DONE:
++			break;
++		default:
++			/* hmm? */
++			break; /* some picky compilers need this */
++		}
++	}
++	if (maxlen != 0) {
++		if (currlen < maxlen - 1) 
++			buffer[currlen] = '\0';
++		else if (maxlen > 0) 
++			buffer[maxlen - 1] = '\0';
++	}
++	
++	return currlen < INT_MAX ? (int)currlen : -1;
++}
++
++static int
++fmtstr(char *buffer, size_t *currlen, size_t maxlen,
++    char *value, int flags, int min, int max)
++{
++	int padlen, strln;     /* amount to pad */
++	int cnt = 0;
++
++#ifdef DEBUG_SNPRINTF
++	printf("fmtstr min=%d max=%d s=[%s]\n", min, max, value);
++#endif
++	if (value == 0) {
++		value = "<NULL>";
++	}
++
++	for (strln = 0; strln < max && value[strln]; ++strln); /* strlen */
++	padlen = min - strln;
++	if (padlen < 0) 
++		padlen = 0;
++	if (flags & DP_F_MINUS) 
++		padlen = -padlen; /* Left Justify */
++	
++	while ((padlen > 0) && (cnt < max)) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		--padlen;
++		++cnt;
++	}
++	while (*value && (cnt < max)) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, *value);
++		value++;
++		++cnt;
++	}
++	while ((padlen < 0) && (cnt < max)) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		++padlen;
++		++cnt;
++	}
++	return 0;
++}
++
++/* Have to handle DP_F_NUM (ie 0x and 0 alternates) */
++
++static int
++fmtint(char *buffer, size_t *currlen, size_t maxlen,
++    intmax_t value, int base, int min, int max, int flags)
++{
++	int signvalue = 0;
++	unsigned LLONG uvalue;
++	char convert[sizeof(uintmax_t) * 8 + 1];
++	int place = 0;
++	int spadlen = 0; /* amount to space pad */
++	int zpadlen = 0; /* amount to zero pad */
++	int caps = 0;
++	
++	if (max < 0)
++		max = 0;
++	
++	uvalue = value;
++	
++	if(!(flags & DP_F_UNSIGNED)) {
++		if( value < 0 ) {
++			signvalue = '-';
++			uvalue = 0 - (uintmax_t)value;
++		} else {
++			if (flags & DP_F_PLUS)  /* Do a sign (+/i) */
++				signvalue = '+';
++			else if (flags & DP_F_SPACE)
++				signvalue = ' ';
++		}
++	}
++  
++	if (flags & DP_F_UP) caps = 1; /* Should characters be upper case? */
++
++	do {
++		convert[place++] =
++			(caps? "0123456789ABCDEF":"0123456789abcdef")
++			[uvalue % (unsigned)base  ];
++		uvalue = (uvalue / (unsigned)base );
++	} while(uvalue && (place < (int)sizeof(convert) - 1));
++	convert[place] = 0;
++
++	zpadlen = max - place;
++	spadlen = min - MAX (max, place) - (signvalue ? 1 : 0);
++	if (zpadlen < 0) zpadlen = 0;
++	if (spadlen < 0) spadlen = 0;
++	if (flags & DP_F_ZERO) {
++		zpadlen = MAX(zpadlen, spadlen);
++		spadlen = 0;
++	}
++	if (flags & DP_F_MINUS) 
++		spadlen = -spadlen; /* Left Justifty */
++
++#ifdef DEBUG_SNPRINTF
++	printf("zpad: %d, spad: %d, min: %d, max: %d, place: %d\n",
++	       zpadlen, spadlen, min, max, place);
++#endif
++
++	/* Spaces */
++	while (spadlen > 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		--spadlen;
++	}
++
++	/* Sign */
++	if (signvalue) 
++		DOPR_OUTCH(buffer, *currlen, maxlen, signvalue);
++
++	/* Zeros */
++	if (zpadlen > 0) {
++		while (zpadlen > 0) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, '0');
++			--zpadlen;
++		}
++	}
++
++	/* Digits */
++	while (place > 0) {
++		--place;
++		DOPR_OUTCH(buffer, *currlen, maxlen, convert[place]);
++	}
++  
++	/* Left Justified spaces */
++	while (spadlen < 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		++spadlen;
++	}
++	return 0;
++}
++
++static LDOUBLE abs_val(LDOUBLE value)
++{
++	LDOUBLE result = value;
++
++	if (value < 0)
++		result = -value;
++	
++	return result;
++}
++
++static LDOUBLE POW10(int val)
++{
++	LDOUBLE result = 1;
++	
++	while (val) {
++		result *= 10;
++		val--;
++	}
++  
++	return result;
++}
++
++static LLONG ROUND(LDOUBLE value)
++{
++	LLONG intpart;
++
++	intpart = (LLONG)value;
++	value = value - intpart;
++	if (value >= 0.5) intpart++;
++	
++	return intpart;
++}
++
++/* a replacement for modf that doesn't need the math library. Should
++   be portable, but slow */
++static double my_modf(double x0, double *iptr)
++{
++	int i;
++	long l;
++	double x = x0;
++	double f = 1.0;
++
++	for (i=0;i<100;i++) {
++		l = (long)x;
++		if (l <= (x+1) && l >= (x-1)) break;
++		x *= 0.1;
++		f *= 10.0;
++	}
++
++	if (i == 100) {
++		/*
++		 * yikes! the number is beyond what we can handle.
++		 * What do we do?
++		 */
++		(*iptr) = 0;
++		return 0;
++	}
++
++	if (i != 0) {
++		double i2;
++		double ret;
++
++		ret = my_modf(x0-l*f, &i2);
++		(*iptr) = l*f + i2;
++		return ret;
++	} 
++
++	(*iptr) = l;
++	return x - (*iptr);
++}
++
++
++static int
++fmtfp (char *buffer, size_t *currlen, size_t maxlen,
++    LDOUBLE fvalue, int min, int max, int flags)
++{
++	int signvalue = 0;
++	double ufvalue;
++	char iconvert[311];
++	char fconvert[311];
++	int iplace = 0;
++	int fplace = 0;
++	int padlen = 0; /* amount to pad */
++	int zpadlen = 0; 
++	int caps = 0;
++	int idx;
++	double intpart;
++	double fracpart;
++	double temp;
++  
++	/* 
++	 * AIX manpage says the default is 0, but Solaris says the default
++	 * is 6, and sprintf on AIX defaults to 6
++	 */
++	if (max < 0)
++		max = 6;
++
++	ufvalue = abs_val (fvalue);
++
++	if (fvalue < 0) {
++		signvalue = '-';
++	} else {
++		if (flags & DP_F_PLUS) { /* Do a sign (+/i) */
++			signvalue = '+';
++		} else {
++			if (flags & DP_F_SPACE)
++				signvalue = ' ';
++		}
++	}
++
++#if 0
++	if (flags & DP_F_UP) caps = 1; /* Should characters be upper case? */
++#endif
++
++#if 0
++	 if (max == 0) ufvalue += 0.5; /* if max = 0 we must round */
++#endif
++
++	/* 
++	 * Sorry, we only support 16 digits past the decimal because of our 
++	 * conversion method
++	 */
++	if (max > 16)
++		max = 16;
++
++	/* We "cheat" by converting the fractional part to integer by
++	 * multiplying by a factor of 10
++	 */
++
++	temp = ufvalue;
++	my_modf(temp, &intpart);
++
++	fracpart = ROUND((POW10(max)) * (ufvalue - intpart));
++	
++	if (fracpart >= POW10(max)) {
++		intpart++;
++		fracpart -= POW10(max);
++	}
++
++	/* Convert integer part */
++	do {
++		temp = intpart*0.1;
++		my_modf(temp, &intpart);
++		idx = (int) ((temp -intpart +0.05)* 10.0);
++		/* idx = (int) (((double)(temp*0.1) -intpart +0.05) *10.0); */
++		/* printf ("%llf, %f, %x\n", temp, intpart, idx); */
++		iconvert[iplace++] =
++			(caps? "0123456789ABCDEF":"0123456789abcdef")[idx];
++	} while (intpart && (iplace < 311));
++	if (iplace == 311) iplace--;
++	iconvert[iplace] = 0;
++
++	/* Convert fractional part */
++	if (fracpart)
++	{
++		do {
++			temp = fracpart*0.1;
++			my_modf(temp, &fracpart);
++			idx = (int) ((temp -fracpart +0.05)* 10.0);
++			/* idx = (int) ((((temp/10) -fracpart) +0.05) *10); */
++			/* printf ("%lf, %lf, %ld\n", temp, fracpart, idx ); */
++			fconvert[fplace++] =
++			(caps? "0123456789ABCDEF":"0123456789abcdef")[idx];
++		} while(fracpart && (fplace < 311));
++		if (fplace == 311) fplace--;
++	}
++	fconvert[fplace] = 0;
++  
++	/* -1 for decimal point, another -1 if we are printing a sign */
++	padlen = min - iplace - max - 1 - ((signvalue) ? 1 : 0); 
++	zpadlen = max - fplace;
++	if (zpadlen < 0) zpadlen = 0;
++	if (padlen < 0) 
++		padlen = 0;
++	if (flags & DP_F_MINUS) 
++		padlen = -padlen; /* Left Justifty */
++	
++	if ((flags & DP_F_ZERO) && (padlen > 0)) {
++		if (signvalue) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, signvalue);
++			--padlen;
++			signvalue = 0;
++		}
++		while (padlen > 0) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, '0');
++			--padlen;
++		}
++	}
++	while (padlen > 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		--padlen;
++	}
++	if (signvalue) 
++		DOPR_OUTCH(buffer, *currlen, maxlen, signvalue);
++	
++	while (iplace > 0) {
++		--iplace;
++		DOPR_OUTCH(buffer, *currlen, maxlen, iconvert[iplace]);
++	}
++
++#ifdef DEBUG_SNPRINTF
++	printf("fmtfp: fplace=%d zpadlen=%d\n", fplace, zpadlen);
++#endif
++
++	/*
++	 * Decimal point.  This should probably use locale to find the correct
++	 * char to print out.
++	 */
++	if (max > 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, '.');
++		
++		while (zpadlen > 0) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, '0');
++			--zpadlen;
++		}
++
++		while (fplace > 0) {
++			--fplace;
++			DOPR_OUTCH(buffer, *currlen, maxlen, fconvert[fplace]);
++		}
++	}
++
++	while (padlen < 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		++padlen;
++	}
++	return 0;
++}
++#endif /* !defined(HAVE_SNPRINTF) || !defined(HAVE_VSNPRINTF) */
++
++#if !defined(HAVE_VSNPRINTF)
++int
++vsnprintf (char *str, size_t count, const char *fmt, va_list args)
++{
++	return dopr(str, count, fmt, args);
++}
++#endif
++
++#if !defined(HAVE_SNPRINTF)
++int
++snprintf(char *str, size_t count, SNPRINTF_CONST char *fmt, ...)
++{
++	size_t ret;
++	va_list ap;
++
++	va_start(ap, fmt);
++	ret = vsnprintf(str, count, fmt, ap);
++	va_end(ap);
++	return ret;
++}
++#endif
+diff -ruN a/source/ssl.c b/source/ssl.c
+--- a/source/ssl.c	2026-01-16 03:18:42
++++ b/source/ssl.c	2026-12-03 16:03:26
+@@ -195,9 +195,18 @@
+ 		SSL_set_mode(new->ssl, SSL_MODE_AUTO_RETRY);
+ 		SSL_set_fd(new->ssl, fd);
+ 
++		/* Send SNI, and check the host name against the certificate. */
++		SSL_set_tlsext_host_name(new->ssl, CP(server_get_name(server)));
++
+ 		if (ssl_level == SSL_VERIFY)
+ 		{
+ 			SSL_set_verify(new->ssl, SSL_VERIFY_PEER, NULL);
++			if (SSL_set1_host(new->ssl, CP(server_get_name(server))) != 1)
++			{
++				yell("Unable to set the SSL host name check");
++				status = SSL_INIT_FAIL;
++				goto cleanup;
++			}
+ 		}
+ 		else
+ 		{
