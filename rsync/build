@@ -7,8 +7,11 @@ CC=/usr/local/bin/gcc-4.2
 CXX=/usr/local/bin/g++-4.2
 CFLAGS='-O2 -march=i486'
 CPPFLAGS='-D_POSIX_SOURCE -I./openstep -I/usr/local/include -I/NextDeveloper/Headers/bsd'
-# Bind executable imports eagerly on OPENSTEP.
-LDFLAGS='-L/usr/local/lib -Wl,-bind_at_load'
+# Do not pass -bind_at_load. With the cctools-806 linker that gcc42 now
+# uses, the flag gives executables that die with a bus error at launch,
+# including configure's conftest. The package test, with its
+# repeated child-exit check, passes without it.
+LDFLAGS='-L/usr/local/lib'
 AWK=/usr/local/bin/gawk
 CONFIG_SHELL=/usr/local/bin/ksh
 export PATH CC CXX CFLAGS CPPFLAGS LDFLAGS AWK CONFIG_SHELL
