@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+DESTDIR=$1
+VERSION=$2
+PATH=/usr/local/bin:$PATH
+CC=/usr/local/bin/gcc-4.2
+CFLAGS='-O2'
+. "$PKG_BUILD_HELPERS"
+
+patch -p1 < "tmux-$VERSION-openstep.patch"
+# The patch changes configure.ac and configure together.  Keep the generated
+# files newer, so that make does not try to run aclocal and automake.
+touch aclocal.m4
+sleep 1
+touch configure Makefile.in
+
+# compat/openstep holds the C99 and POSIX headers that OPENSTEP lacks.
+# _POSIX_SOURCE and _NEXT_SOURCE expose both interface sets in the native
+# headers.
+CPPFLAGS="-D_POSIX_SOURCE -D_NEXT_SOURCE -I`pwd`/compat/openstep"
+CPPFLAGS="$CPPFLAGS -I/usr/local/include/ncurses -I/usr/local/include"
+CPPFLAGS="$CPPFLAGS -I/NextDeveloper/Headers/bsd"
+LDFLAGS=-L/usr/local/lib
+GREP=/usr/local/bin/grep
+EGREP=/usr/local/bin/egrep
+AWK=/usr/local/bin/gawk
+CONFIG_SHELL=/usr/local/bin/ksh
+PKG_CONFIG=false
+export CC CFLAGS CPPFLAGS LDFLAGS GREP EGREP AWK CONFIG_SHELL PKG_CONFIG
+
+run_configure --prefix=/usr/local \
+    --build=i386-next-openstep4 --host=i386-next-openstep4 \
+    --disable-dependency-tracking
+gnumake
+gnumake install DESTDIR="$DESTDIR"

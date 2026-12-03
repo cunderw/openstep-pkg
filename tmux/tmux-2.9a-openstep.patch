@@ -1,0 +1,2296 @@
+--- a/compat.h
++++ b/compat.h
+@@ -25,6 +25,10 @@
+ #include <stdio.h>
+ #include <termios.h>
+ #include <wchar.h>
++
++#ifdef NeXT
++#include "compat/openstep.h"
++#endif
+ 
+ #ifndef __GNUC__
+ #define __attribute__(a)
+--- /dev/null
++++ b/compat/forkpty-openstep.c
+@@ -0,0 +1,115 @@
++/*
++ * forkpty for OPENSTEP 4.2, which has BSD /dev/ptyXY pairs but no openpty.
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
++ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
++ * OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++#include <sys/types.h>
++#include <sys/ioctl.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <termios.h>
++#include <unistd.h>
++
++#include "compat.h"
++
++/*
++ * A new OPENSTEP pty slave has no ICRNL, ONLCR or ECHO, so a shell in it does
++ * not see a carriage return as the end of a line, and it has 7-bit characters.
++ * Give it the usual BSD terminal defaults, as other systems do.
++ */
++static int
++sane(int fd)
++{
++	struct termios	tio;
++
++	if (tcgetattr(fd, &tio) == -1)
++		return (-1);
++	tio.c_iflag |= BRKINT|ICRNL|IXON;
++	tio.c_iflag &= ~ISTRIP;
++	tio.c_cflag = (tio.c_cflag & ~(CSIZE|PARENB)) | CS8;
++	tio.c_oflag |= OPOST|ONLCR;
++	tio.c_lflag |= ECHO|ECHOE|ECHOK|ICANON|ISIG;
++#ifdef IEXTEN
++	tio.c_lflag |= IEXTEN;
++#endif
++#ifdef ECHOKE
++	tio.c_lflag |= ECHOKE;
++#endif
++#ifdef ECHOCTL
++	tio.c_lflag |= ECHOCTL;
++#endif
++	return (tcsetattr(fd, TCSANOW, &tio));
++}
++
++pid_t
++forkpty(int *master, char *name, struct termios *tio, struct winsize *ws)
++{
++	char		 device[] = "/dev/ptyXY";
++	const char	*bank, *unit;
++	int		 fd, slave;
++	pid_t		 pid;
++
++	for (bank = "pqrstuvwxyzPQRST"; *bank != '\0'; bank++) {
++		device[8] = *bank;
++		for (unit = "0123456789abcdef"; *unit != '\0'; unit++) {
++			device[9] = *unit;
++			device[5] = 'p';
++			if ((fd = open(device, O_RDWR)) == -1) {
++				if (errno == ENOENT)
++					goto none;
++				continue;
++			}
++			device[5] = 't';
++			if (access(device, R_OK|W_OK) == 0)
++				goto found;
++			close(fd);
++		}
++	}
++none:
++	errno = EAGAIN;
++	return (-1);
++
++found:
++	if (name != NULL)
++		strlcpy(name, device, TTY_NAME_MAX);
++	switch (pid = fork()) {
++	case -1:
++		close(fd);
++		return (-1);
++	case 0:
++		close(fd);
++		/* Leave any old terminal; the first open of the slave then
++		 * makes it the controlling terminal. */
++		if (setsid() == -1)
++			_exit(1);
++		if ((slave = open(device, O_RDWR)) == -1)
++			_exit(1);
++		if (tio != NULL && tcsetattr(slave, TCSAFLUSH, tio) == -1)
++			_exit(1);
++		if (tio == NULL && sane(slave) == -1)
++			_exit(1);
++		if (ws != NULL && ioctl(slave, TIOCSWINSZ, ws) == -1)
++			_exit(1);
++		dup2(slave, 0);
++		dup2(slave, 1);
++		dup2(slave, 2);
++		if (slave > 2)
++			close(slave);
++		return (0);
++	}
++	*master = fd;
++	return (pid);
++}
+--- a/compat/imsg-buffer.c
++++ b/compat/imsg-buffer.c
+@@ -229,15 +229,19 @@
+ 	unsigned int	 i = 0;
+ 	ssize_t		 n;
+ 	struct msghdr	 msg;
++#ifndef NeXT
+ 	struct cmsghdr	*cmsg;
+ 	union {
+ 		struct cmsghdr	hdr;
+ 		char		buf[CMSG_SPACE(sizeof(int))];
+ 	} cmsgbuf;
++#endif
+ 
+ 	memset(&iov, 0, sizeof(iov));
+ 	memset(&msg, 0, sizeof(msg));
++#ifndef NeXT
+ 	memset(&cmsgbuf, 0, sizeof(cmsgbuf));
++#endif
+ 	TAILQ_FOREACH(buf, &msgbuf->bufs, entry) {
+ 		if (i >= IOV_MAX)
+ 			break;
+@@ -252,6 +256,11 @@
+ 	msg.msg_iovlen = i;
+ 
+ 	if (buf != NULL && buf->fd != -1) {
++#ifdef NeXT
++		/* OPENSTEP has 4.3BSD msg_accrights. */
++		msg.msg_accrights = (caddr_t)&buf->fd;
++		msg.msg_accrightslen = sizeof(int);
++#else
+ 		msg.msg_control = (caddr_t)&cmsgbuf.buf;
+ 		msg.msg_controllen = sizeof(cmsgbuf.buf);
+ 		cmsg = CMSG_FIRSTHDR(&msg);
+@@ -259,6 +268,7 @@
+ 		cmsg->cmsg_level = SOL_SOCKET;
+ 		cmsg->cmsg_type = SCM_RIGHTS;
+ 		*(int *)CMSG_DATA(cmsg) = buf->fd;
++#endif
+ 	}
+ 
+ again:
+--- a/compat/imsg.c
++++ b/compat/imsg.c
+@@ -43,10 +43,70 @@
+ 	TAILQ_INIT(&ibuf->fds);
+ }
+ 
++#ifdef NeXT
++/* OPENSTEP has 4.3BSD msg_accrights instead of control messages. */
+ ssize_t
+ imsg_read(struct imsgbuf *ibuf)
+ {
+ 	struct msghdr		 msg;
++	struct iovec		 iov;
++	ssize_t			 n = -1;
++	int			 fds[4], i, j, hole, keep;
++	struct imsg_fd		*ifd;
++
++	memset(&msg, 0, sizeof(msg));
++
++	iov.iov_base = ibuf->r.buf + ibuf->r.wpos;
++	iov.iov_len = sizeof(ibuf->r.buf) - ibuf->r.wpos;
++	msg.msg_iov = &iov;
++	msg.msg_iovlen = 1;
++
++again:
++	if (getdtablecount() + imsg_fd_overhead + (int)(sizeof(fds) / sizeof(fds[0]))
++	    >= getdtablesize()) {
++		errno = EAGAIN;
++		return (-1);
++	}
++
++	/*
++	 * recvmsg fails with EMSGSIZE when it receives a descriptor and the
++	 * descriptor table has no free slot below its highest descriptor.
++	 * Open two slots and free the lower one.
++	 */
++	hole = dup(ibuf->fd);
++	keep = (hole != -1) ? dup(ibuf->fd) : -1;
++	if (hole != -1)
++		close(hole);
++	msg.msg_accrights = (caddr_t)fds;
++	msg.msg_accrightslen = sizeof(fds);
++	n = recvmsg(ibuf->fd, &msg, 0);
++	if (keep != -1)
++		close(keep);
++	if (n == -1) {
++		if (errno == EINTR)
++			goto again;
++		return (-1);
++	}
++
++	ibuf->r.wpos += n;
++
++	j = msg.msg_accrightslen / sizeof(int);
++	for (i = 0; i < j; i++) {
++		if ((ifd = calloc(1, sizeof(struct imsg_fd))) == NULL) {
++			close(fds[i]);
++			continue;
++		}
++		ifd->fd = fds[i];
++		TAILQ_INSERT_TAIL(&ibuf->fds, ifd, entry);
++	}
++
++	return (n);
++}
++#else
++ssize_t
++imsg_read(struct imsgbuf *ibuf)
++{
++	struct msghdr		 msg;
+ 	struct cmsghdr		*cmsg;
+ 	union {
+ 		struct cmsghdr hdr;
+@@ -119,6 +179,7 @@
+ 	free(ifd);
+ 	return (n);
+ }
++#endif
+ 
+ ssize_t
+ imsg_get(struct imsgbuf *ibuf, struct imsg *imsg)
+--- /dev/null
++++ b/compat/openstep-printf.c
+@@ -0,0 +1,883 @@
++/* Bounded C99 vsnprintf for OPENSTEP, whose libc has none.
++   Adapted from OpenSSH 7.9p1 openbsd-compat/bsd-snprintf.c.
++   Included by osdep-openstep.c. */
++/*
++ * Copyright Patrick Powell 1995
++ * This code is based on code written by Patrick Powell (papowell@astart.com)
++ * It may be used for any purpose as long as this notice remains intact
++ * on all source code distributions
++ */
++
++/**************************************************************
++ * Original:
++ * Patrick Powell Tue Apr 11 09:48:21 PDT 1995
++ * A bombproof version of doprnt (dopr) included.
++ * Sigh.  This sort of thing is always nasty do deal with.  Note that
++ * the version here does not include floating point...
++ *
++ * snprintf() is used instead of sprintf() as it does limit checks
++ * for string length.  This covers a nasty loophole.
++ *
++ * The other functions are there to prevent NULL pointers from
++ * causing nast effects.
++ *
++ * More Recently:
++ *  Brandon Long <blong@fiction.net> 9/15/96 for mutt 0.43
++ *  This was ugly.  It is still ugly.  I opted out of floating point
++ *  numbers, but the formatter understands just about everything
++ *  from the normal C string format, at least as far as I can tell from
++ *  the Solaris 2.5 printf(3S) man page.
++ *
++ *  Brandon Long <blong@fiction.net> 10/22/97 for mutt 0.87.1
++ *    Ok, added some minimal floating point support, which means this
++ *    probably requires libm on most operating systems.  Don't yet
++ *    support the exponent (e,E) and sigfig (g,G).  Also, fmtint()
++ *    was pretty badly broken, it just wasn't being exercised in ways
++ *    which showed it, so that's been fixed.  Also, formatted the code
++ *    to mutt conventions, and removed dead code left over from the
++ *    original.  Also, there is now a builtin-test, just compile with:
++ *           gcc -DTEST_SNPRINTF -o snprintf snprintf.c -lm
++ *    and run snprintf for results.
++ * 
++ *  Thomas Roessler <roessler@guug.de> 01/27/98 for mutt 0.89i
++ *    The PGP code was using unsigned hexadecimal formats. 
++ *    Unfortunately, unsigned formats simply didn't work.
++ *
++ *  Michael Elkins <me@cs.hmc.edu> 03/05/98 for mutt 0.90.8
++ *    The original code assumed that both snprintf() and vsnprintf() were
++ *    missing.  Some systems only have snprintf() but not vsnprintf(), so
++ *    the code is now broken down under HAVE_SNPRINTF and HAVE_VSNPRINTF.
++ *
++ *  Andrew Tridgell (tridge@samba.org) Oct 1998
++ *    fixed handling of %.0f
++ *    added test for HAVE_LONG_DOUBLE
++ *
++ * tridge@samba.org, idra@samba.org, April 2001
++ *    got rid of fcvt code (twas buggy and made testing harder)
++ *    added C99 semantics
++ *
++ * date: 2002/12/19 19:56:31;  author: herb;  state: Exp;  lines: +2 -0
++ * actually print args for %g and %e
++ * 
++ * date: 2002/06/03 13:37:52;  author: jmcd;  state: Exp;  lines: +8 -0
++ * Since includes.h isn't included here, VA_COPY has to be defined here.  I don't
++ * see any include file that is guaranteed to be here, so I'm defining it
++ * locally.  Fixes AIX and Solaris builds.
++ * 
++ * date: 2002/06/03 03:07:24;  author: tridge;  state: Exp;  lines: +5 -13
++ * put the ifdef for HAVE_VA_COPY in one place rather than in lots of
++ * functions
++ * 
++ * date: 2002/05/17 14:51:22;  author: jmcd;  state: Exp;  lines: +21 -4
++ * Fix usage of va_list passed as an arg.  Use __va_copy before using it
++ * when it exists.
++ * 
++ * date: 2002/04/16 22:38:04;  author: idra;  state: Exp;  lines: +20 -14
++ * Fix incorrect zpadlen handling in fmtfp.
++ * Thanks to Ollie Oldham <ollie.oldham@metro-optix.com> for spotting it.
++ * few mods to make it easier to compile the tests.
++ * addedd the "Ollie" test to the floating point ones.
++ *
++ * Martin Pool (mbp@samba.org) April 2003
++ *    Remove NO_CONFIG_H so that the test case can be built within a source
++ *    tree with less trouble.
++ *    Remove unnecessary SAFE_FREE() definition.
++ *
++ * Martin Pool (mbp@samba.org) May 2003
++ *    Put in a prototype for dummy_snprintf() to quiet compiler warnings.
++ *
++ *    Move #endif to make sure VA_COPY, LDOUBLE, etc are defined even
++ *    if the C library has some snprintf functions already.
++ *
++ * Damien Miller (djm@mindrot.org) Jan 2007
++ *    Fix integer overflows in return value.
++ *    Make formatting quite a bit faster by inlining dopr_outch()
++ *
++ **************************************************************/
++
++#include <stdio.h>
++#include <sys/types.h>
++#include <stdint.h>
++#define HAVE_LONG_LONG 1
++#define SNPRINTF_CONST const
++#define VA_COPY(dest, src) ((dest) = (src))
++#undef HAVE_SNPRINTF
++#undef HAVE_VSNPRINTF
++
++#if defined(BROKEN_SNPRINTF)		/* For those with broken snprintf() */
++# undef HAVE_SNPRINTF
++# undef HAVE_VSNPRINTF
++#endif
++
++#if !defined(HAVE_SNPRINTF) || !defined(HAVE_VSNPRINTF)
++
++#include <ctype.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <limits.h>
++#include <errno.h>
++
++#ifdef HAVE_LONG_DOUBLE
++# define LDOUBLE long double
++#else
++# define LDOUBLE double
++#endif
++
++#ifdef HAVE_LONG_LONG
++# define LLONG long long
++#else
++# define LLONG long
++#endif
++
++/*
++ * dopr(): poor man's version of doprintf
++ */
++
++/* format read states */
++#define DP_S_DEFAULT 0
++#define DP_S_FLAGS   1
++#define DP_S_MIN     2
++#define DP_S_DOT     3
++#define DP_S_MAX     4
++#define DP_S_MOD     5
++#define DP_S_CONV    6
++#define DP_S_DONE    7
++
++/* format flags - Bits */
++#define DP_F_MINUS 	(1 << 0)
++#define DP_F_PLUS  	(1 << 1)
++#define DP_F_SPACE 	(1 << 2)
++#define DP_F_NUM   	(1 << 3)
++#define DP_F_ZERO  	(1 << 4)
++#define DP_F_UP    	(1 << 5)
++#define DP_F_UNSIGNED 	(1 << 6)
++
++/* Conversion Flags */
++#define DP_C_SHORT   1
++#define DP_C_LONG    2
++#define DP_C_LDOUBLE 3
++#define DP_C_LLONG   4
++#define DP_C_SIZE    5
++#define DP_C_INTMAX  6
++
++#define char_to_int(p) ((p)- '0')
++#ifndef MAX
++# define MAX(p,q) (((p) >= (q)) ? (p) : (q))
++#endif
++
++#define DOPR_OUTCH(buf, pos, buflen, thechar) \
++	do { \
++		if (pos + 1 >= INT_MAX) { \
++			errno = ERANGE; \
++			return -1; \
++		} \
++		if (pos < buflen) \
++			buf[pos] = thechar; \
++		(pos)++; \
++	} while (0)
++
++static int dopr(char *buffer, size_t maxlen, const char *format, 
++    va_list args_in);
++static int fmtstr(char *buffer, size_t *currlen, size_t maxlen,
++    char *value, int flags, int min, int max);
++static int fmtint(char *buffer, size_t *currlen, size_t maxlen,
++    intmax_t value, int base, int min, int max, int flags);
++static int fmtfp(char *buffer, size_t *currlen, size_t maxlen,
++    LDOUBLE fvalue, int min, int max, int flags);
++
++static int
++dopr(char *buffer, size_t maxlen, const char *format, va_list args_in)
++{
++	char ch;
++	intmax_t value;
++	LDOUBLE fvalue;
++	char *strvalue;
++	int min;
++	int max;
++	int state;
++	int flags;
++	int cflags;
++	size_t currlen;
++	va_list args;
++
++	VA_COPY(args, args_in);
++	
++	state = DP_S_DEFAULT;
++	currlen = flags = cflags = min = 0;
++	max = -1;
++	ch = *format++;
++	
++	while (state != DP_S_DONE) {
++		if (ch == '\0') 
++			state = DP_S_DONE;
++
++		switch(state) {
++		case DP_S_DEFAULT:
++			if (ch == '%') 
++				state = DP_S_FLAGS;
++			else
++				DOPR_OUTCH(buffer, currlen, maxlen, ch);
++			ch = *format++;
++			break;
++		case DP_S_FLAGS:
++			switch (ch) {
++			case '-':
++				flags |= DP_F_MINUS;
++				ch = *format++;
++				break;
++			case '+':
++				flags |= DP_F_PLUS;
++				ch = *format++;
++				break;
++			case ' ':
++				flags |= DP_F_SPACE;
++				ch = *format++;
++				break;
++			case '#':
++				flags |= DP_F_NUM;
++				ch = *format++;
++				break;
++			case '0':
++				flags |= DP_F_ZERO;
++				ch = *format++;
++				break;
++			default:
++				state = DP_S_MIN;
++				break;
++			}
++			break;
++		case DP_S_MIN:
++			if (isdigit((unsigned char)ch)) {
++				min = 10*min + char_to_int (ch);
++				ch = *format++;
++			} else if (ch == '*') {
++				min = va_arg (args, int);
++				ch = *format++;
++				state = DP_S_DOT;
++			} else {
++				state = DP_S_DOT;
++			}
++			break;
++		case DP_S_DOT:
++			if (ch == '.') {
++				state = DP_S_MAX;
++				ch = *format++;
++			} else { 
++				state = DP_S_MOD;
++			}
++			break;
++		case DP_S_MAX:
++			if (isdigit((unsigned char)ch)) {
++				if (max < 0)
++					max = 0;
++				max = 10*max + char_to_int (ch);
++				ch = *format++;
++			} else if (ch == '*') {
++				max = va_arg (args, int);
++				ch = *format++;
++				state = DP_S_MOD;
++			} else {
++				state = DP_S_MOD;
++			}
++			break;
++		case DP_S_MOD:
++			switch (ch) {
++			case 'h':
++				cflags = DP_C_SHORT;
++				ch = *format++;
++				break;
++			case 'j':
++				cflags = DP_C_INTMAX;
++				ch = *format++;
++				break;
++			case 'l':
++				cflags = DP_C_LONG;
++				ch = *format++;
++				if (ch == 'l') {	/* It's a long long */
++					cflags = DP_C_LLONG;
++					ch = *format++;
++				}
++				break;
++			case 'L':
++				cflags = DP_C_LDOUBLE;
++				ch = *format++;
++				break;
++			case 'z':
++				cflags = DP_C_SIZE;
++				ch = *format++;
++				break;
++			default:
++				break;
++			}
++			state = DP_S_CONV;
++			break;
++		case DP_S_CONV:
++			switch (ch) {
++			case 'd':
++			case 'i':
++				if (cflags == DP_C_SHORT) 
++					value = va_arg (args, int);
++				else if (cflags == DP_C_LONG)
++					value = va_arg (args, long int);
++				else if (cflags == DP_C_LLONG)
++					value = va_arg (args, LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, ssize_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, intmax_t);
++				else
++					value = va_arg (args, int);
++				if (fmtint(buffer, &currlen, maxlen,
++				    value, 10, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'o':
++				flags |= DP_F_UNSIGNED;
++				if (cflags == DP_C_SHORT)
++					value = va_arg (args, unsigned int);
++				else if (cflags == DP_C_LONG)
++					value = (LLONG)va_arg (args, unsigned long int);
++				else if (cflags == DP_C_LLONG)
++					value = (LLONG)va_arg (args, unsigned LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, size_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, uintmax_t);
++				else
++					value = (LLONG)va_arg (args, unsigned int);
++				if (fmtint(buffer, &currlen, maxlen, value,
++				    8, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'u':
++				flags |= DP_F_UNSIGNED;
++				if (cflags == DP_C_SHORT)
++					value = va_arg (args, unsigned int);
++				else if (cflags == DP_C_LONG)
++					value = (LLONG)va_arg (args, unsigned long int);
++				else if (cflags == DP_C_LLONG)
++					value = (LLONG)va_arg (args, unsigned LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, size_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, uintmax_t);
++				else
++					value = (LLONG)va_arg (args, unsigned int);
++				if (fmtint(buffer, &currlen, maxlen, value,
++				    10, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'X':
++				flags |= DP_F_UP;
++			case 'x':
++				flags |= DP_F_UNSIGNED;
++				if (cflags == DP_C_SHORT)
++					value = va_arg (args, unsigned int);
++				else if (cflags == DP_C_LONG)
++					value = (LLONG)va_arg (args, unsigned long int);
++				else if (cflags == DP_C_LLONG)
++					value = (LLONG)va_arg (args, unsigned LLONG);
++				else if (cflags == DP_C_SIZE)
++					value = va_arg (args, size_t);
++				else if (cflags == DP_C_INTMAX)
++					value = va_arg (args, uintmax_t);
++				else
++					value = (LLONG)va_arg (args, unsigned int);
++				if (fmtint(buffer, &currlen, maxlen, value,
++				    16, min, max, flags) == -1)
++					return -1;
++				break;
++			case 'f':
++				if (cflags == DP_C_LDOUBLE)
++					fvalue = va_arg (args, LDOUBLE);
++				else
++					fvalue = va_arg (args, double);
++				if (fmtfp(buffer, &currlen, maxlen, fvalue,
++				    min, max, flags) == -1)
++					return -1;
++				break;
++			case 'E':
++				flags |= DP_F_UP;
++			case 'e':
++				if (cflags == DP_C_LDOUBLE)
++					fvalue = va_arg (args, LDOUBLE);
++				else
++					fvalue = va_arg (args, double);
++				if (fmtfp(buffer, &currlen, maxlen, fvalue,
++				    min, max, flags) == -1)
++					return -1;
++				break;
++			case 'G':
++				flags |= DP_F_UP;
++			case 'g':
++				if (cflags == DP_C_LDOUBLE)
++					fvalue = va_arg (args, LDOUBLE);
++				else
++					fvalue = va_arg (args, double);
++				if (fmtfp(buffer, &currlen, maxlen, fvalue,
++				    min, max, flags) == -1)
++					return -1;
++				break;
++			case 'c':
++				DOPR_OUTCH(buffer, currlen, maxlen,
++				    va_arg (args, int));
++				break;
++			case 's':
++				strvalue = va_arg (args, char *);
++				if (!strvalue) strvalue = "(NULL)";
++				if (max == -1) {
++					max = strlen(strvalue);
++				}
++				if (min > 0 && max >= 0 && min > max) max = min;
++				if (fmtstr(buffer, &currlen, maxlen,
++				    strvalue, flags, min, max) == -1)
++					return -1;
++				break;
++			case 'p':
++				strvalue = va_arg (args, void *);
++				if (fmtint(buffer, &currlen, maxlen,
++				    (long) strvalue, 16, min, max, flags) == -1)
++					return -1;
++				break;
++#if we_dont_want_this_in_openssh
++			case 'n':
++				if (cflags == DP_C_SHORT) {
++					short int *num;
++					num = va_arg (args, short int *);
++					*num = currlen;
++				} else if (cflags == DP_C_LONG) {
++					long int *num;
++					num = va_arg (args, long int *);
++					*num = (long int)currlen;
++				} else if (cflags == DP_C_LLONG) {
++					LLONG *num;
++					num = va_arg (args, LLONG *);
++					*num = (LLONG)currlen;
++				} else if (cflags == DP_C_SIZE) {
++					ssize_t *num;
++					num = va_arg (args, ssize_t *);
++					*num = (ssize_t)currlen;
++				} else if (cflags == DP_C_INTMAX) {
++					intmax_t *num;
++					num = va_arg (args, intmax_t *);
++					*num = (intmax_t)currlen;
++				} else {
++					int *num;
++					num = va_arg (args, int *);
++					*num = currlen;
++				}
++				break;
++#endif
++			case '%':
++				DOPR_OUTCH(buffer, currlen, maxlen, ch);
++				break;
++			case 'w':
++				/* not supported yet, treat as next char */
++				ch = *format++;
++				break;
++			default:
++				/* Unknown, skip */
++				break;
++			}
++			ch = *format++;
++			state = DP_S_DEFAULT;
++			flags = cflags = min = 0;
++			max = -1;
++			break;
++		case DP_S_DONE:
++			break;
++		default:
++			/* hmm? */
++			break; /* some picky compilers need this */
++		}
++	}
++	if (maxlen != 0) {
++		if (currlen < maxlen - 1) 
++			buffer[currlen] = '\0';
++		else if (maxlen > 0) 
++			buffer[maxlen - 1] = '\0';
++	}
++	
++	return currlen < INT_MAX ? (int)currlen : -1;
++}
++
++static int
++fmtstr(char *buffer, size_t *currlen, size_t maxlen,
++    char *value, int flags, int min, int max)
++{
++	int padlen, strln;     /* amount to pad */
++	int cnt = 0;
++
++#ifdef DEBUG_SNPRINTF
++	printf("fmtstr min=%d max=%d s=[%s]\n", min, max, value);
++#endif
++	if (value == 0) {
++		value = "<NULL>";
++	}
++
++	for (strln = 0; strln < max && value[strln]; ++strln); /* strlen */
++	padlen = min - strln;
++	if (padlen < 0) 
++		padlen = 0;
++	if (flags & DP_F_MINUS) 
++		padlen = -padlen; /* Left Justify */
++	
++	while ((padlen > 0) && (cnt < max)) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		--padlen;
++		++cnt;
++	}
++	while (*value && (cnt < max)) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, *value);
++		value++;
++		++cnt;
++	}
++	while ((padlen < 0) && (cnt < max)) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		++padlen;
++		++cnt;
++	}
++	return 0;
++}
++
++/* Have to handle DP_F_NUM (ie 0x and 0 alternates) */
++
++static int
++fmtint(char *buffer, size_t *currlen, size_t maxlen,
++    intmax_t value, int base, int min, int max, int flags)
++{
++	int signvalue = 0;
++	unsigned LLONG uvalue;
++	char convert[sizeof(uintmax_t) * 8 + 1];
++	int place = 0;
++	int spadlen = 0; /* amount to space pad */
++	int zpadlen = 0; /* amount to zero pad */
++	int caps = 0;
++	
++	if (max < 0)
++		max = 0;
++	
++	uvalue = value;
++	
++	if(!(flags & DP_F_UNSIGNED)) {
++		if( value < 0 ) {
++			signvalue = '-';
++			uvalue = 0 - (uintmax_t)value;
++		} else {
++			if (flags & DP_F_PLUS)  /* Do a sign (+/i) */
++				signvalue = '+';
++			else if (flags & DP_F_SPACE)
++				signvalue = ' ';
++		}
++	}
++  
++	if (flags & DP_F_UP) caps = 1; /* Should characters be upper case? */
++
++	do {
++		convert[place++] =
++			(caps? "0123456789ABCDEF":"0123456789abcdef")
++			[uvalue % (unsigned)base  ];
++		uvalue = (uvalue / (unsigned)base );
++	} while(uvalue && (place < (int)sizeof(convert) - 1));
++	convert[place] = 0;
++
++	zpadlen = max - place;
++	spadlen = min - MAX (max, place) - (signvalue ? 1 : 0);
++	if (zpadlen < 0) zpadlen = 0;
++	if (spadlen < 0) spadlen = 0;
++	if (flags & DP_F_ZERO) {
++		zpadlen = MAX(zpadlen, spadlen);
++		spadlen = 0;
++	}
++	if (flags & DP_F_MINUS) 
++		spadlen = -spadlen; /* Left Justifty */
++
++#ifdef DEBUG_SNPRINTF
++	printf("zpad: %d, spad: %d, min: %d, max: %d, place: %d\n",
++	       zpadlen, spadlen, min, max, place);
++#endif
++
++	/* Spaces */
++	while (spadlen > 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		--spadlen;
++	}
++
++	/* Sign */
++	if (signvalue) 
++		DOPR_OUTCH(buffer, *currlen, maxlen, signvalue);
++
++	/* Zeros */
++	if (zpadlen > 0) {
++		while (zpadlen > 0) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, '0');
++			--zpadlen;
++		}
++	}
++
++	/* Digits */
++	while (place > 0) {
++		--place;
++		DOPR_OUTCH(buffer, *currlen, maxlen, convert[place]);
++	}
++  
++	/* Left Justified spaces */
++	while (spadlen < 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		++spadlen;
++	}
++	return 0;
++}
++
++static LDOUBLE abs_val(LDOUBLE value)
++{
++	LDOUBLE result = value;
++
++	if (value < 0)
++		result = -value;
++	
++	return result;
++}
++
++static LDOUBLE POW10(int val)
++{
++	LDOUBLE result = 1;
++	
++	while (val) {
++		result *= 10;
++		val--;
++	}
++  
++	return result;
++}
++
++static LLONG ROUND(LDOUBLE value)
++{
++	LLONG intpart;
++
++	intpart = (LLONG)value;
++	value = value - intpart;
++	if (value >= 0.5) intpart++;
++	
++	return intpart;
++}
++
++/* a replacement for modf that doesn't need the math library. Should
++   be portable, but slow */
++static double my_modf(double x0, double *iptr)
++{
++	int i;
++	long l;
++	double x = x0;
++	double f = 1.0;
++
++	for (i=0;i<100;i++) {
++		l = (long)x;
++		if (l <= (x+1) && l >= (x-1)) break;
++		x *= 0.1;
++		f *= 10.0;
++	}
++
++	if (i == 100) {
++		/*
++		 * yikes! the number is beyond what we can handle.
++		 * What do we do?
++		 */
++		(*iptr) = 0;
++		return 0;
++	}
++
++	if (i != 0) {
++		double i2;
++		double ret;
++
++		ret = my_modf(x0-l*f, &i2);
++		(*iptr) = l*f + i2;
++		return ret;
++	} 
++
++	(*iptr) = l;
++	return x - (*iptr);
++}
++
++
++static int
++fmtfp (char *buffer, size_t *currlen, size_t maxlen,
++    LDOUBLE fvalue, int min, int max, int flags)
++{
++	int signvalue = 0;
++	double ufvalue;
++	char iconvert[311];
++	char fconvert[311];
++	int iplace = 0;
++	int fplace = 0;
++	int padlen = 0; /* amount to pad */
++	int zpadlen = 0; 
++	int caps = 0;
++	int idx;
++	double intpart;
++	double fracpart;
++	double temp;
++  
++	/* 
++	 * AIX manpage says the default is 0, but Solaris says the default
++	 * is 6, and sprintf on AIX defaults to 6
++	 */
++	if (max < 0)
++		max = 6;
++
++	ufvalue = abs_val (fvalue);
++
++	if (fvalue < 0) {
++		signvalue = '-';
++	} else {
++		if (flags & DP_F_PLUS) { /* Do a sign (+/i) */
++			signvalue = '+';
++		} else {
++			if (flags & DP_F_SPACE)
++				signvalue = ' ';
++		}
++	}
++
++#if 0
++	if (flags & DP_F_UP) caps = 1; /* Should characters be upper case? */
++#endif
++
++#if 0
++	 if (max == 0) ufvalue += 0.5; /* if max = 0 we must round */
++#endif
++
++	/* 
++	 * Sorry, we only support 16 digits past the decimal because of our 
++	 * conversion method
++	 */
++	if (max > 16)
++		max = 16;
++
++	/* We "cheat" by converting the fractional part to integer by
++	 * multiplying by a factor of 10
++	 */
++
++	temp = ufvalue;
++	my_modf(temp, &intpart);
++
++	fracpart = ROUND((POW10(max)) * (ufvalue - intpart));
++	
++	if (fracpart >= POW10(max)) {
++		intpart++;
++		fracpart -= POW10(max);
++	}
++
++	/* Convert integer part */
++	do {
++		temp = intpart*0.1;
++		my_modf(temp, &intpart);
++		idx = (int) ((temp -intpart +0.05)* 10.0);
++		/* idx = (int) (((double)(temp*0.1) -intpart +0.05) *10.0); */
++		/* printf ("%llf, %f, %x\n", temp, intpart, idx); */
++		iconvert[iplace++] =
++			(caps? "0123456789ABCDEF":"0123456789abcdef")[idx];
++	} while (intpart && (iplace < 311));
++	if (iplace == 311) iplace--;
++	iconvert[iplace] = 0;
++
++	/* Convert fractional part */
++	if (fracpart)
++	{
++		do {
++			temp = fracpart*0.1;
++			my_modf(temp, &fracpart);
++			idx = (int) ((temp -fracpart +0.05)* 10.0);
++			/* idx = (int) ((((temp/10) -fracpart) +0.05) *10); */
++			/* printf ("%lf, %lf, %ld\n", temp, fracpart, idx ); */
++			fconvert[fplace++] =
++			(caps? "0123456789ABCDEF":"0123456789abcdef")[idx];
++		} while(fracpart && (fplace < 311));
++		if (fplace == 311) fplace--;
++	}
++	fconvert[fplace] = 0;
++  
++	/* -1 for decimal point, another -1 if we are printing a sign */
++	padlen = min - iplace - max - 1 - ((signvalue) ? 1 : 0); 
++	zpadlen = max - fplace;
++	if (zpadlen < 0) zpadlen = 0;
++	if (padlen < 0) 
++		padlen = 0;
++	if (flags & DP_F_MINUS) 
++		padlen = -padlen; /* Left Justifty */
++	
++	if ((flags & DP_F_ZERO) && (padlen > 0)) {
++		if (signvalue) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, signvalue);
++			--padlen;
++			signvalue = 0;
++		}
++		while (padlen > 0) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, '0');
++			--padlen;
++		}
++	}
++	while (padlen > 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		--padlen;
++	}
++	if (signvalue) 
++		DOPR_OUTCH(buffer, *currlen, maxlen, signvalue);
++	
++	while (iplace > 0) {
++		--iplace;
++		DOPR_OUTCH(buffer, *currlen, maxlen, iconvert[iplace]);
++	}
++
++#ifdef DEBUG_SNPRINTF
++	printf("fmtfp: fplace=%d zpadlen=%d\n", fplace, zpadlen);
++#endif
++
++	/*
++	 * Decimal point.  This should probably use locale to find the correct
++	 * char to print out.
++	 */
++	if (max > 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, '.');
++		
++		while (zpadlen > 0) {
++			DOPR_OUTCH(buffer, *currlen, maxlen, '0');
++			--zpadlen;
++		}
++
++		while (fplace > 0) {
++			--fplace;
++			DOPR_OUTCH(buffer, *currlen, maxlen, fconvert[fplace]);
++		}
++	}
++
++	while (padlen < 0) {
++		DOPR_OUTCH(buffer, *currlen, maxlen, ' ');
++		++padlen;
++	}
++	return 0;
++}
++#endif /* !defined(HAVE_SNPRINTF) || !defined(HAVE_VSNPRINTF) */
++
++#if !defined(HAVE_VSNPRINTF)
++int
++vsnprintf (char *str, size_t count, const char *fmt, va_list args)
++{
++	return dopr(str, count, fmt, args);
++}
++#endif
++
++#if !defined(HAVE_SNPRINTF)
++int
++snprintf(char *str, size_t count, SNPRINTF_CONST char *fmt, ...)
++{
++	size_t ret;
++	va_list ap;
++
++	va_start(ap, fmt);
++	ret = vsnprintf(str, count, fmt, ap);
++	va_end(ap);
++	return ret;
++}
++#endif
+--- /dev/null
++++ b/compat/openstep.h
+@@ -0,0 +1,114 @@
++/*
++ * OPENSTEP 4.2 compatibility for tmux.  libsys lacks these C99 and POSIX
++ * interfaces; osdep-openstep.c implements them.
++ */
++
++#ifndef OPENSTEP_COMPAT_H
++#define OPENSTEP_COMPAT_H
++
++#include <sys/types.h>
++#include <sys/time.h>
++#include <sys/utsname.h>
++
++#include <errno.h>
++#include <limits.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <termios.h>
++#include <time.h>
++
++#ifndef socklen_t
++typedef int socklen_t;
++#endif
++
++#ifndef LLONG_MAX
++#define LLONG_MAX	9223372036854775807LL
++#endif
++#ifndef LLONG_MIN
++#define LLONG_MIN	(-LLONG_MAX - 1LL)
++#endif
++
++#ifndef SHUT_RD
++#define SHUT_RD		0
++#define SHUT_WR		1
++#define SHUT_RDWR	2
++#endif
++
++/* Large and aligned enough for OPENSTEP IPv4 and Unix socket addresses. */
++struct sockaddr_storage {
++	unsigned short	ss_family;
++	char		ss_padding[122];
++	unsigned long	ss_align;
++};
++
++#ifndef EILSEQ
++#define EILSEQ		EINVAL
++#endif
++
++#ifndef OCRNL
++#define OCRNL		0
++#endif
++#ifndef ONLRET
++#define ONLRET		0
++#endif
++
++extern char	**environ;
++
++/* Private flag, translated to the inverse of BSD SV_INTERRUPT. */
++#ifndef SA_RESTART
++#define SA_RESTART	0x10000000
++#endif
++
++/* writev accepts at most 16 iovecs and sendmsg at most 15. */
++#ifndef IOV_MAX
++#define IOV_MAX		15
++#endif
++
++/*
++ * The native wchar_t has 16 bits and the native multibyte functions are not
++ * UTF-8.  tmux uses wide characters only to convert UTF-8, so use 32-bit
++ * code points and UTF-8 conversions of its own.
++ */
++typedef int openstep_wchar_t;
++#define wchar_t openstep_wchar_t
++#undef MB_LEN_MAX
++#define MB_LEN_MAX	4
++#undef MB_CUR_MAX
++#define MB_CUR_MAX	4
++int	openstep_mbtowc(wchar_t *, const char *, size_t);
++int	openstep_wctomb(char *, wchar_t);
++int	wcwidth(wchar_t);
++#define mbtowc openstep_mbtowc
++#define wctomb openstep_wctomb
++
++/* The native formatter has no snprintf and no C99 length modifiers. */
++int	snprintf(char *, size_t, const char *, ...);
++int	vsnprintf(char *, size_t, const char *, va_list);
++int	openstep_vfprintf(FILE *, const char *, va_list);
++int	openstep_fprintf(FILE *, const char *, ...);
++#define vfprintf openstep_vfprintf
++#define fprintf openstep_fprintf
++
++long long	 strtoll(const char *, char **, int);
++char		*strdup(const char *);
++int		 putenv(char *);
++char		*getcwd(char *, size_t);
++char		*strsignal(int);
++struct tm	*gmtime_r(const time_t *, struct tm *);
++char		*ctime_r(const time_t *, char *);
++pid_t		 waitpid(pid_t, int *, int);
++pid_t		 setsid(void);
++
++/* libsys exports these BSD interfaces, but the POSIX headers hide them. */
++int	ioctl(int, unsigned long, ...);
++int	getdtablesize(void);
++int	gethostname(char *, int);
++int	killpg(int, int);
++int	sigblock(int);
++int	sigsetmask(int);
++int	setpgrp(int, int);
++char	*getwd(char *);
++
++#endif /* OPENSTEP_COMPAT_H */
+--- /dev/null
++++ b/compat/openstep/arpa/nameser.h
+@@ -0,0 +1,5 @@
++/* The native arpa/nameser.h does not compile with _POSIX_SOURCE, and tmux
++   uses nothing from it. */
++#ifndef OPENSTEP_ARPA_NAMESER_H
++#define OPENSTEP_ARPA_NAMESER_H
++#endif
+--- /dev/null
++++ b/compat/openstep/fnmatch.h
+@@ -0,0 +1,10 @@
++/* OPENSTEP has no fnmatch. */
++#ifndef OPENSTEP_FNMATCH_H
++#define OPENSTEP_FNMATCH_H
++#define FNM_NOMATCH	1
++#define FNM_NOESCAPE	0x01
++#define FNM_PATHNAME	0x02
++#define FNM_PERIOD	0x04
++#define FNM_CASEFOLD	0x10
++int	fnmatch(const char *, const char *, int);
++#endif
+--- /dev/null
++++ b/compat/openstep/glob.h
+@@ -0,0 +1,18 @@
++/* OPENSTEP has no glob.  This glob expands one directory level: the
++   last path component may hold fnmatch patterns. */
++#ifndef OPENSTEP_GLOB_H
++#define OPENSTEP_GLOB_H
++#include <stddef.h>
++typedef struct {
++	size_t	  gl_pathc;
++	char	**gl_pathv;
++	size_t	  gl_offs;
++} glob_t;
++#define GLOB_NOSPACE	(-1)
++#define GLOB_ABORTED	(-2)
++#define GLOB_NOMATCH	(-3)
++#define GLOB_NOSORT	0x0020
++#define GLOB_NOCHECK	0x0010
++int	glob(const char *, int, int (*)(const char *, int), glob_t *);
++void	globfree(glob_t *);
++#endif
+--- /dev/null
++++ b/compat/openstep/inttypes.h
+@@ -0,0 +1,5 @@
++/* OPENSTEP has no inttypes.h. */
++#ifndef OPENSTEP_INTTYPES_H
++#define OPENSTEP_INTTYPES_H
++#include <stdint.h>
++#endif
+--- /dev/null
++++ b/compat/openstep/langinfo.h
+@@ -0,0 +1,6 @@
++/* OPENSTEP has no langinfo.h.  The port's character functions are UTF-8. */
++#ifndef OPENSTEP_LANGINFO_H
++#define OPENSTEP_LANGINFO_H
++#define CODESET 0
++char	*nl_langinfo(int);
++#endif
+--- /dev/null
++++ b/compat/openstep/libgen.h
+@@ -0,0 +1,6 @@
++/* OPENSTEP has no libgen.h. */
++#ifndef OPENSTEP_LIBGEN_H
++#define OPENSTEP_LIBGEN_H
++char	*basename(const char *);
++char	*dirname(const char *);
++#endif
+--- /dev/null
++++ b/compat/openstep/resolv.h
+@@ -0,0 +1,6 @@
++/* The native resolv.h needs arpa/nameser.h, which does not compile with
++   _POSIX_SOURCE.  tmux includes it only for b64_ntop and b64_pton, and
++   compat.h declares those. */
++#ifndef OPENSTEP_RESOLV_H
++#define OPENSTEP_RESOLV_H
++#endif
+--- /dev/null
++++ b/compat/openstep/stdint.h
+@@ -0,0 +1,29 @@
++/* OPENSTEP has no stdint.h.  These types match its ILP32 i386 ABI. */
++#ifndef OPENSTEP_STDINT_H
++#define OPENSTEP_STDINT_H
++typedef signed char		int8_t;
++typedef unsigned char		uint8_t;
++typedef short			int16_t;
++typedef unsigned short		uint16_t;
++typedef int			int32_t;
++typedef unsigned int		uint32_t;
++typedef long long		int64_t;
++typedef unsigned long long	uint64_t;
++typedef long			intptr_t;
++typedef unsigned long		uintptr_t;
++typedef long long		intmax_t;
++typedef unsigned long long	uintmax_t;
++#define INT8_MAX	127
++#define INT16_MAX	32767
++#define INT32_MAX	2147483647
++#define INT64_MAX	9223372036854775807LL
++#define INT32_MIN	(-INT32_MAX - 1)
++#define INT64_MIN	(-INT64_MAX - 1)
++#define UINT8_MAX	255
++#define UINT16_MAX	65535
++#define UINT32_MAX	4294967295U
++#define UINT64_MAX	18446744073709551615ULL
++#define SIZE_MAX	UINT32_MAX
++#define INTMAX_MAX	INT64_MAX
++#define UINTMAX_MAX	UINT64_MAX
++#endif
+--- /dev/null
++++ b/compat/openstep/wchar.h
+@@ -0,0 +1,7 @@
++/* OPENSTEP has no wchar.h.  The tmux port decodes UTF-8 itself; see
++   compat/openstep.h. */
++#ifndef OPENSTEP_WCHAR_H
++#define OPENSTEP_WCHAR_H
++#include <stddef.h>
++#include <stdlib.h>
++#endif
+--- a/configure
++++ b/configure
+@@ -6378,7 +6378,14 @@
+ 	if test "x$found_cmsg_data" = xyes; then
+ 		XOPEN_DEFINES="-D_XOPEN_SOURCE -D_XOPEN_SOURCE_EXTENDED"
+ 	else
+-		as_fn_error $? "\"CMSG_DATA not found\"" "$LINENO" 5
++		case "$host_os" in
++			*nextstep*|*openstep*)
++				# OPENSTEP passes descriptors in msg_accrights.
++				;;
++			*)
++				as_fn_error $? "\"CMSG_DATA not found\"" "$LINENO" 5
++				;;
++		esac
+ 	fi
+ fi
+ 
+@@ -7190,6 +7197,11 @@
+ 		{ $as_echo "$as_me:${as_lineno-$LINENO}: result: cygwin" >&5
+ $as_echo "cygwin" >&6; }
+ 		PLATFORM=cygwin
++		;;
++	*nextstep*|*openstep*)
++		{ $as_echo "$as_me:${as_lineno-$LINENO}: result: openstep" >&5
++$as_echo "openstep" >&6; }
++		PLATFORM=openstep
+ 		;;
+ 	*)
+ 		{ $as_echo "$as_me:${as_lineno-$LINENO}: result: unknown" >&5
+--- a/configure.ac
++++ b/configure.ac
+@@ -349,7 +349,14 @@
+ 	if test "x$found_cmsg_data" = xyes; then
+ 		XOPEN_DEFINES="-D_XOPEN_SOURCE -D_XOPEN_SOURCE_EXTENDED"
+ 	else
+-		AC_MSG_ERROR("CMSG_DATA not found")
++		case "$host_os" in
++			*nextstep*|*openstep*)
++				# OPENSTEP passes descriptors in msg_accrights.
++				;;
++			*)
++				AC_MSG_ERROR("CMSG_DATA not found")
++				;;
++		esac
+ 	fi
+ fi
+ AC_SUBST(XOPEN_DEFINES)
+@@ -631,6 +638,10 @@
+ 	*cygwin*|*msys*)
+ 		AC_MSG_RESULT(cygwin)
+ 		PLATFORM=cygwin
++		;;
++	*nextstep*|*openstep*)
++		AC_MSG_RESULT(openstep)
++		PLATFORM=openstep
+ 		;;
+ 	*)
+ 		AC_MSG_RESULT(unknown)
+--- /dev/null
++++ b/osdep-openstep.c
+@@ -0,0 +1,858 @@
++/*
++ * OPENSTEP 4.2 platform layer for tmux.
++ *
++ * OPENSTEP libsys is a 4.3BSD C library.  It has no snprintf, no POSIX
++ * signal or terminal functions and no UTF-8 multibyte support.  This file
++ * implements what tmux needs on top of the BSD interfaces it does have.
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
++ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
++ * OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++#include <sys/types.h>
++#include <sys/dir.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++
++#include <ctype.h>
++#include <errno.h>
++#include <event.h>
++#include <fcntl.h>
++#include <fnmatch.h>
++#include <glob.h>
++#include <langinfo.h>
++#include <libgen.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "tmux.h"
++
++char *
++osdep_get_name(__unused int fd, __unused char *tty)
++{
++	return (NULL);
++}
++
++char *
++osdep_get_cwd(__unused int fd)
++{
++	return (NULL);
++}
++
++struct event_base *
++osdep_event_init(void)
++{
++	return (event_init());
++}
++
++/* Strings. */
++
++char *
++strdup(const char *s)
++{
++	size_t	 n = strlen(s) + 1;
++	char	*copy;
++
++	if ((copy = malloc(n)) != NULL)
++		memcpy(copy, s, n);
++	return (copy);
++}
++
++long long
++strtoll(const char *s, char **end, int base)
++{
++	const char		*p = s, *digits;
++	unsigned long long	 value = 0, limit;
++	int			 negative = 0, any = 0, d, overflow = 0;
++
++	while (isspace((unsigned char)*p))
++		p++;
++	if (*p == '-' || *p == '+')
++		negative = (*p++ == '-');
++	if ((base == 0 || base == 16) && p[0] == '0' &&
++	    (p[1] == 'x' || p[1] == 'X') && isxdigit((unsigned char)p[2])) {
++		p += 2;
++		base = 16;
++	} else if (base == 0)
++		base = (*p == '0') ? 8 : 10;
++	if (base < 2 || base > 36) {
++		errno = EINVAL;
++		if (end != NULL)
++			*end = (char *)s;
++		return (0);
++	}
++	limit = negative ? (unsigned long long)LLONG_MAX + 1 : LLONG_MAX;
++	for (;; p++) {
++		if (isdigit((unsigned char)*p))
++			d = *p - '0';
++		else if (isalpha((unsigned char)*p))
++			d = tolower((unsigned char)*p) - 'a' + 10;
++		else
++			break;
++		if (d >= base)
++			break;
++		any = 1;
++		if (value > (limit - d) / base)
++			overflow = 1;
++		else
++			value = value * base + d;
++	}
++	if (end != NULL)
++		*end = (char *)(any ? p : s);
++	if (overflow) {
++		errno = ERANGE;
++		return (negative ? LLONG_MIN : LLONG_MAX);
++	}
++	if (negative)
++		return (value == limit ? LLONG_MIN : -(long long)value);
++	return ((long long)value);
++}
++
++char *
++strsignal(int sig)
++{
++	static char	buf[32];
++
++	snprintf(buf, sizeof buf, "Signal %d", sig);
++	return (buf);
++}
++
++char *
++basename(const char *path)
++{
++	static char	 buf[MAXPATHLEN];
++	const char	*end, *start;
++
++	if (path == NULL || *path == '\0')
++		return (strcpy(buf, "."));
++	end = path + strlen(path) - 1;
++	while (end > path && *end == '/')
++		end--;
++	start = end;
++	while (start > path && start[-1] != '/')
++		start--;
++	if ((size_t)(end - start + 1) >= sizeof buf) {
++		errno = ENAMETOOLONG;
++		return (NULL);
++	}
++	memcpy(buf, start, end - start + 1);
++	buf[end - start + 1] = '\0';
++	return (buf);
++}
++
++char *
++dirname(const char *path)
++{
++	static char	 buf[MAXPATHLEN];
++	const char	*end;
++
++	if (path == NULL || *path == '\0')
++		return (strcpy(buf, "."));
++	end = path + strlen(path) - 1;
++	while (end > path && *end == '/')
++		end--;
++	while (end > path && *end != '/')
++		end--;
++	if (*end != '/')
++		return (strcpy(buf, "."));
++	while (end > path && *end == '/')
++		end--;
++	if ((size_t)(end - path + 1) >= sizeof buf) {
++		errno = ENAMETOOLONG;
++		return (NULL);
++	}
++	memcpy(buf, path, end - path + 1);
++	buf[end - path + 1] = '\0';
++	return (buf);
++}
++
++/* Environment and system information. */
++
++/* The caller keeps ownership of the string, as with POSIX putenv. */
++int
++putenv(char *entry)
++{
++	extern char	**environ;
++	static char	**owned;
++	char		 *equals = strchr(entry, '='), **copy;
++	size_t		  len, count = 0, i;
++
++	len = equals != NULL ? (size_t)(equals - entry) : strlen(entry);
++	if (len == 0) {
++		errno = EINVAL;
++		return (-1);
++	}
++	for (; environ != NULL && environ[count] != NULL; count++) {
++		if (strncmp(environ[count], entry, len) == 0 &&
++		    environ[count][len] == '=') {
++			environ[count] = entry;
++			return (0);
++		}
++	}
++	if ((copy = malloc((count + 2) * sizeof *copy)) == NULL) {
++		errno = ENOMEM;
++		return (-1);
++	}
++	for (i = 0; i < count; i++)
++		copy[i] = environ[i];
++	copy[count] = entry;
++	copy[count + 1] = NULL;
++	if (environ == owned)
++		free(owned);
++	owned = environ = copy;
++	return (0);
++}
++
++char *
++getcwd(char *buf, size_t size)
++{
++	char	path[MAXPATHLEN];
++
++	if (getwd(path) == NULL) {
++		errno = EACCES;
++		return (NULL);
++	}
++	if (buf == NULL) {
++		if (size == 0)
++			size = strlen(path) + 1;
++		if ((buf = malloc(size)) == NULL)
++			return (NULL);
++	}
++	if (strlen(path) >= size) {
++		errno = ERANGE;
++		return (NULL);
++	}
++	return (strcpy(buf, path));
++}
++
++int
++uname(struct utsname *name)
++{
++	memset(name, 0, sizeof *name);
++	strlcpy(name->sysname, "OPENSTEP", sizeof name->sysname);
++	if (gethostname(name->nodename, sizeof name->nodename) != 0)
++		strlcpy(name->nodename, "localhost", sizeof name->nodename);
++	strlcpy(name->release, "4.2", sizeof name->release);
++	strlcpy(name->version, "4.2", sizeof name->version);
++	strlcpy(name->machine, "i386", sizeof name->machine);
++	return (0);
++}
++
++struct tm *
++gmtime_r(const time_t *clock, struct tm *result)
++{
++	struct tm	*tm;
++
++	if ((tm = gmtime(clock)) == NULL)
++		return (NULL);
++	*result = *tm;
++	return (result);
++}
++
++char *
++ctime_r(const time_t *clock, char *buf)
++{
++	char	*s;
++
++	if ((s = ctime(clock)) == NULL)
++		return (NULL);
++	return (strcpy(buf, s));
++}
++
++/* tmux runs these conversions on UTF-8 data whatever the locale says. */
++char *
++nl_langinfo(__unused int item)
++{
++	return ("UTF-8");
++}
++
++/* Processes and signals.  POSIX masks use the BSD 32-bit layout. */
++
++/* OPENSTEP wait4 fails with ECHILD for pid -1 and takes 0 as any child. */
++pid_t
++waitpid(pid_t pid, int *status, int options)
++{
++	if (pid == -1)
++		pid = 0;
++	return (wait4(pid, (union wait *)status, options, NULL));
++}
++
++/* libsys has the BSD getpgrp(pid); unistd.h declares the POSIX one. */
++int	openstep_getpgrp(int) __asm__("_getpgrp");
++
++pid_t
++setsid(void)
++{
++	pid_t	pid = getpid();
++	int	fd;
++
++	if (openstep_getpgrp(0) == pid) {
++		errno = EPERM;
++		return (-1);
++	}
++	if ((fd = open("/dev/tty", O_RDWR)) != -1) {
++		ioctl(fd, TIOCNOTTY, 0);
++		close(fd);
++	}
++	if (setpgrp(0, pid) != 0)
++		return (-1);
++	return (pid);
++}
++
++static int
++openstep_signal_valid(int sig)
++{
++	if (sig > 0 && sig < 32)
++		return (1);
++	errno = EINVAL;
++	return (0);
++}
++
++int
++sigemptyset(sigset_t *set)
++{
++	*set = 0;
++	return (0);
++}
++
++int
++sigfillset(sigset_t *set)
++{
++	*set = ~0;
++	return (0);
++}
++
++int
++sigaddset(sigset_t *set, int sig)
++{
++	if (!openstep_signal_valid(sig))
++		return (-1);
++	*set |= sigmask(sig);
++	return (0);
++}
++
++int
++sigdelset(sigset_t *set, int sig)
++{
++	if (!openstep_signal_valid(sig))
++		return (-1);
++	*set &= ~sigmask(sig);
++	return (0);
++}
++
++int
++sigismember(const sigset_t *set, int sig)
++{
++	if (!openstep_signal_valid(sig))
++		return (-1);
++	return ((*set & sigmask(sig)) != 0);
++}
++
++int
++sigprocmask(int how, const sigset_t *set, sigset_t *old)
++{
++	int	previous;
++
++	if (set == NULL)
++		previous = sigblock(0);
++	else {
++		switch (how) {
++		case SIG_BLOCK:
++			previous = sigblock(*set);
++			break;
++		case SIG_UNBLOCK:
++			previous = sigblock(0);
++			sigsetmask(previous & ~*set);
++			break;
++		case SIG_SETMASK:
++			previous = sigsetmask(*set);
++			break;
++		default:
++			errno = EINVAL;
++			return (-1);
++		}
++	}
++	if (old != NULL)
++		*old = previous;
++	return (0);
++}
++
++int
++sigaction(int sig, const struct sigaction *act, struct sigaction *old)
++{
++	struct sigvec	vec, prev;
++
++	if (act != NULL) {
++		if (act->sa_flags & ~SA_RESTART) {
++			errno = EINVAL;
++			return (-1);
++		}
++		vec.sv_handler = act->sa_handler;
++		vec.sv_mask = act->sa_mask;
++		vec.sv_flags = (act->sa_flags & SA_RESTART) ? 0 : SV_INTERRUPT;
++	}
++	if (sigvec(sig, act != NULL ? &vec : NULL,
++	    old != NULL ? &prev : NULL) != 0)
++		return (-1);
++	if (old != NULL) {
++		old->sa_handler = prev.sv_handler;
++		old->sa_mask = prev.sv_mask;
++		old->sa_flags = (prev.sv_flags & SV_INTERRUPT) ? 0 : SA_RESTART;
++	}
++	return (0);
++}
++
++/* Terminals.  The kernel has the termios ioctls; libsys has no wrappers. */
++
++int
++tcgetattr(int fd, struct termios *tio)
++{
++	return (ioctl(fd, TIOCGETA, tio));
++}
++
++int
++tcsetattr(int fd, int action, const struct termios *tio)
++{
++	struct termios	copy = *tio;
++	unsigned long	request;
++
++	switch (action) {
++	case TCSANOW:
++		request = TIOCSETA;
++		break;
++	case TCSADRAIN:
++		request = TIOCSETAW;
++		break;
++	case TCSAFLUSH:
++		request = TIOCSETAF;
++		break;
++	default:
++		errno = EINVAL;
++		return (-1);
++	}
++	return (ioctl(fd, request, &copy));
++}
++
++speed_t
++cfgetispeed(const struct termios *tio)
++{
++	return (tio->c_ispeed);
++}
++
++speed_t
++cfgetospeed(const struct termios *tio)
++{
++	return (tio->c_ospeed);
++}
++
++int
++cfsetispeed(struct termios *tio, int speed)
++{
++	tio->c_ispeed = speed;
++	return (0);
++}
++
++int
++cfsetospeed(struct termios *tio, int speed)
++{
++	tio->c_ospeed = speed;
++	return (0);
++}
++
++int
++tcflush(int fd, int queue)
++{
++	int	which;
++
++	switch (queue) {
++	case TCIFLUSH:
++		which = FREAD;
++		break;
++	case TCOFLUSH:
++		which = FWRITE;
++		break;
++	case TCIOFLUSH:
++		which = FREAD|FWRITE;
++		break;
++	default:
++		errno = EINVAL;
++		return (-1);
++	}
++	return (ioctl(fd, TIOCFLUSH, &which));
++}
++
++/* UTF-8 conversion and character width. */
++
++int
++openstep_mbtowc(wchar_t *pwc, const char *s, size_t n)
++{
++	const unsigned char	*p = (const unsigned char *)s;
++	int			 len, i;
++	wchar_t			 wc, min;
++
++	if (s == NULL)
++		return (0);
++	if (n == 0)
++		return (-1);
++	if (p[0] < 0x80) {
++		len = 1;
++		wc = p[0];
++		min = 0;
++	} else if ((p[0] & 0xe0) == 0xc0) {
++		len = 2;
++		wc = p[0] & 0x1f;
++		min = 0x80;
++	} else if ((p[0] & 0xf0) == 0xe0) {
++		len = 3;
++		wc = p[0] & 0x0f;
++		min = 0x800;
++	} else if ((p[0] & 0xf8) == 0xf0) {
++		len = 4;
++		wc = p[0] & 0x07;
++		min = 0x10000;
++	} else {
++		errno = EILSEQ;
++		return (-1);
++	}
++	if ((size_t)len > n) {
++		errno = EILSEQ;
++		return (-1);
++	}
++	for (i = 1; i < len; i++) {
++		if ((p[i] & 0xc0) != 0x80) {
++			errno = EILSEQ;
++			return (-1);
++		}
++		wc = (wc << 6) | (p[i] & 0x3f);
++	}
++	if (wc < min || wc > 0x10ffff || (wc >= 0xd800 && wc <= 0xdfff)) {
++		errno = EILSEQ;
++		return (-1);
++	}
++	if (pwc != NULL)
++		*pwc = wc;
++	return (wc == 0 ? 0 : len);
++}
++
++int
++openstep_wctomb(char *s, wchar_t wc)
++{
++	unsigned char	*p = (unsigned char *)s;
++
++	if (s == NULL)
++		return (0);
++	if (wc < 0 || wc > 0x10ffff || (wc >= 0xd800 && wc <= 0xdfff)) {
++		errno = EILSEQ;
++		return (-1);
++	}
++	if (wc < 0x80) {
++		p[0] = wc;
++		return (1);
++	}
++	if (wc < 0x800) {
++		p[0] = 0xc0 | (wc >> 6);
++		p[1] = 0x80 | (wc & 0x3f);
++		return (2);
++	}
++	if (wc < 0x10000) {
++		p[0] = 0xe0 | (wc >> 12);
++		p[1] = 0x80 | ((wc >> 6) & 0x3f);
++		p[2] = 0x80 | (wc & 0x3f);
++		return (3);
++	}
++	p[0] = 0xf0 | (wc >> 18);
++	p[1] = 0x80 | ((wc >> 12) & 0x3f);
++	p[2] = 0x80 | ((wc >> 6) & 0x3f);
++	p[3] = 0x80 | (wc & 0x3f);
++	return (4);
++}
++
++struct openstep_range {
++	wchar_t	first;
++	wchar_t	last;
++};
++
++/* Main combining-mark and zero-width blocks. */
++static const struct openstep_range openstep_zero_width[] = {
++	{ 0x0300, 0x036f }, { 0x0483, 0x0489 }, { 0x0591, 0x05bd },
++	{ 0x0610, 0x061a }, { 0x064b, 0x065f }, { 0x0e31, 0x0e31 },
++	{ 0x0e34, 0x0e3a }, { 0x0e47, 0x0e4e }, { 0x1ab0, 0x1aff },
++	{ 0x1dc0, 0x1dff }, { 0x200b, 0x200f }, { 0x202a, 0x202e },
++	{ 0x2060, 0x2064 }, { 0x20d0, 0x20ff }, { 0xfe00, 0xfe0f },
++	{ 0xfe20, 0xfe2f }, { 0xfeff, 0xfeff }, { 0xe0100, 0xe01ef }
++};
++
++/* East Asian wide and fullwidth blocks, and the main emoji blocks. */
++static const struct openstep_range openstep_double_width[] = {
++	{ 0x1100, 0x115f }, { 0x231a, 0x231b }, { 0x2329, 0x232a },
++	{ 0x23e9, 0x23ec }, { 0x23f0, 0x23f0 }, { 0x23f3, 0x23f3 },
++	{ 0x25fd, 0x25fe }, { 0x2614, 0x2615 }, { 0x2648, 0x2653 },
++	{ 0x267f, 0x267f }, { 0x2693, 0x2693 }, { 0x26a1, 0x26a1 },
++	{ 0x26aa, 0x26ab }, { 0x26bd, 0x26be }, { 0x26c4, 0x26c5 },
++	{ 0x26ce, 0x26ce }, { 0x26d4, 0x26d4 }, { 0x26ea, 0x26ea },
++	{ 0x26f2, 0x26f3 }, { 0x26f5, 0x26f5 }, { 0x26fa, 0x26fa },
++	{ 0x26fd, 0x26fd }, { 0x2705, 0x2705 }, { 0x270a, 0x270b },
++	{ 0x2728, 0x2728 }, { 0x274c, 0x274c }, { 0x274e, 0x274e },
++	{ 0x2753, 0x2755 }, { 0x2757, 0x2757 }, { 0x2795, 0x2797 },
++	{ 0x27b0, 0x27b0 }, { 0x27bf, 0x27bf }, { 0x2b1b, 0x2b1c },
++	{ 0x2b50, 0x2b50 }, { 0x2b55, 0x2b55 }, { 0x2e80, 0x303e },
++	{ 0x3041, 0x33ff }, { 0x3400, 0x4dbf }, { 0x4e00, 0x9fff },
++	{ 0xa000, 0xa4cf }, { 0xa960, 0xa97f }, { 0xac00, 0xd7a3 },
++	{ 0xf900, 0xfaff }, { 0xfe10, 0xfe19 }, { 0xfe30, 0xfe6f },
++	{ 0xff00, 0xff60 }, { 0xffe0, 0xffe6 }, { 0x1f004, 0x1f004 },
++	{ 0x1f0cf, 0x1f0cf }, { 0x1f18e, 0x1f18e }, { 0x1f191, 0x1f19a },
++	{ 0x1f200, 0x1f2ff }, { 0x1f300, 0x1f64f }, { 0x1f680, 0x1f6ff },
++	{ 0x1f7e0, 0x1f7eb }, { 0x1f90c, 0x1f9ff }, { 0x1fa70, 0x1faff },
++	{ 0x20000, 0x2fffd }, { 0x30000, 0x3fffd }
++};
++
++static int
++openstep_in_table(wchar_t wc, const struct openstep_range *table, size_t n)
++{
++	size_t	low = 0, high = n, mid;
++
++	while (low < high) {
++		mid = (low + high) / 2;
++		if (wc < table[mid].first)
++			high = mid;
++		else if (wc > table[mid].last)
++			low = mid + 1;
++		else
++			return (1);
++	}
++	return (0);
++}
++
++int
++wcwidth(wchar_t wc)
++{
++	if (wc == 0)
++		return (0);
++	if (wc < 0x20 || (wc >= 0x7f && wc < 0xa0))
++		return (-1);
++	if (openstep_in_table(wc, openstep_zero_width,
++	    nitems(openstep_zero_width)))
++		return (0);
++	if (openstep_in_table(wc, openstep_double_width,
++	    nitems(openstep_double_width)))
++		return (2);
++	return (1);
++}
++
++/* Patterns and file names. */
++
++int
++fnmatch(const char *pattern, const char *string, int flags)
++{
++	const char	*p;
++	int		 negate, match;
++	char		 c, first, last;
++
++	for (;;) {
++		switch (c = *pattern++) {
++		case '\0':
++			return (*string == '\0' ? 0 : FNM_NOMATCH);
++		case '?':
++			if (*string == '\0')
++				return (FNM_NOMATCH);
++			string++;
++			break;
++		case '*':
++			while (*pattern == '*')
++				pattern++;
++			if (*pattern == '\0')
++				return (0);
++			for (; *string != '\0'; string++) {
++				if (fnmatch(pattern, string, flags) == 0)
++					return (0);
++			}
++			return (FNM_NOMATCH);
++		case '[':
++			if (*string == '\0')
++				return (FNM_NOMATCH);
++			p = pattern;
++			negate = (*p == '!' || *p == '^');
++			if (negate)
++				p++;
++			match = 0;
++			do {
++				first = *p++;
++				if (first == '\0')
++					return (FNM_NOMATCH);
++				if (first == '\\' && !(flags & FNM_NOESCAPE))
++					first = *p++;
++				last = first;
++				if (p[0] == '-' && p[1] != ']' && p[1] != '\0') {
++					last = p[1];
++					p += 2;
++					if (last == '\\' &&
++					    !(flags & FNM_NOESCAPE))
++						last = *p++;
++				}
++				if (*string >= first && *string <= last)
++					match = 1;
++			} while (*p != ']');
++			if (match == negate)
++				return (FNM_NOMATCH);
++			pattern = p + 1;
++			string++;
++			break;
++		case '\\':
++			if (!(flags & FNM_NOESCAPE) && *pattern != '\0')
++				c = *pattern++;
++			/* FALLTHROUGH */
++		default:
++			if (c != *string++)
++				return (FNM_NOMATCH);
++			break;
++		}
++	}
++}
++
++static int
++openstep_glob_compare(const void *a, const void *b)
++{
++	return (strcmp(*(char * const *)a, *(char * const *)b));
++}
++
++static int
++openstep_glob_add(glob_t *g, const char *path)
++{
++	char	**v;
++
++	v = realloc(g->gl_pathv, (g->gl_pathc + 2) * sizeof *v);
++	if (v == NULL)
++		return (GLOB_NOSPACE);
++	g->gl_pathv = v;
++	if ((v[g->gl_pathc] = strdup(path)) == NULL)
++		return (GLOB_NOSPACE);
++	v[++g->gl_pathc] = NULL;
++	return (0);
++}
++
++int
++glob(const char *pattern, int flags, __unused int (*errfunc)(const char *,
++    int), glob_t *g)
++{
++	const char	*slash, *name;
++	char		 dir[MAXPATHLEN], path[MAXPATHLEN];
++	DIR		*d;
++	struct direct	*de;
++	struct stat	 sb;
++	int		 error = 0;
++
++	g->gl_pathc = 0;
++	g->gl_pathv = NULL;
++	g->gl_offs = 0;
++
++	slash = strrchr(pattern, '/');
++	name = slash != NULL ? slash + 1 : pattern;
++	if (strpbrk(name, "*?[") == NULL) {
++		if (stat(pattern, &sb) == 0)
++			return (openstep_glob_add(g, pattern));
++		if (flags & GLOB_NOCHECK)
++			return (openstep_glob_add(g, pattern));
++		return (GLOB_NOMATCH);
++	}
++
++	if (slash == NULL)
++		strlcpy(dir, ".", sizeof dir);
++	else if (slash == pattern)
++		strlcpy(dir, "/", sizeof dir);
++	else {
++		if ((size_t)(slash - pattern) >= sizeof dir)
++			return (GLOB_NOSPACE);
++		memcpy(dir, pattern, slash - pattern);
++		dir[slash - pattern] = '\0';
++	}
++	if ((d = opendir(dir)) == NULL)
++		return (GLOB_ABORTED);
++	/* libsys returns BSD entries whatever the declaration says. */
++	while (error == 0 && (de = (struct direct *)readdir(d)) != NULL) {
++		if (de->d_name[0] == '.' && name[0] != '.')
++			continue;
++		if (fnmatch(name, de->d_name, 0) != 0)
++			continue;
++		if (slash == NULL)
++			strlcpy(path, de->d_name, sizeof path);
++		else {
++			snprintf(path, sizeof path, "%.*s%s",
++			    (int)(name - pattern), pattern, de->d_name);
++		}
++		error = openstep_glob_add(g, path);
++	}
++	closedir(d);
++	if (error != 0)
++		return (error);
++	if (g->gl_pathc == 0) {
++		if (flags & GLOB_NOCHECK)
++			return (openstep_glob_add(g, pattern));
++		return (GLOB_NOMATCH);
++	}
++	if (!(flags & GLOB_NOSORT))
++		qsort(g->gl_pathv, g->gl_pathc, sizeof *g->gl_pathv,
++		    openstep_glob_compare);
++	return (0);
++}
++
++void
++globfree(glob_t *g)
++{
++	size_t	i;
++
++	for (i = 0; i < g->gl_pathc; i++)
++		free(g->gl_pathv[i]);
++	free(g->gl_pathv);
++	g->gl_pathv = NULL;
++	g->gl_pathc = 0;
++}
++
++/* Formatted output with C99 length modifiers. */
++
++#include "compat/openstep-printf.c"
++
++int
++openstep_vfprintf(FILE *f, const char *fmt, va_list ap)
++{
++	char	 local[512], *buf = local;
++	int	 len;
++	va_list	 ap2;
++
++	va_copy(ap2, ap);
++	len = vsnprintf(local, sizeof local, fmt, ap);
++	if (len >= 0 && (size_t)len >= sizeof local) {
++		if ((buf = malloc((size_t)len + 1)) == NULL)
++			len = -1;
++		else
++			len = vsnprintf(buf, (size_t)len + 1, fmt, ap2);
++	}
++	va_end(ap2);
++	if (len > 0 && fwrite(buf, 1, len, f) != (size_t)len)
++		len = -1;
++	if (buf != local)
++		free(buf);
++	return (len);
++}
++
++int
++openstep_fprintf(FILE *f, const char *fmt, ...)
++{
++	va_list	ap;
++	int	len;
++
++	va_start(ap, fmt);
++	len = openstep_vfprintf(f, fmt, ap);
++	va_end(ap);
++	return (len);
++}
