@@ -1,0 +1,94 @@
+#!/bin/sh
+set -e
+work=${TMPDIR-/tmp}/libevent-pkg-test-$$
+mkdir "$work"
+trap 'rm -rf "$work"' 0
+trap 'exit 1' 1 2 3 15
+cat > "$work/smoke.c" <<'EOS'
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <libc.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <event2/event.h>
+#include <event2/buffer.h>
+
+extern void _exit(int);
+
+static struct event_base *base;
+static int got_read, got_timer, got_child, drained;
+
+static void on_read(evutil_socket_t fd, short what, void *arg)
+{
+    char buf[4096];
+    int n = read(fd, buf, sizeof buf);
+    if (n > 0) drained += n;
+    if (drained >= 40 * 100) got_read = 1;
+}
+static void on_timer(evutil_socket_t fd, short what, void *arg) { got_timer = 1; }
+static void on_child(evutil_socket_t sig, short what, void *arg)
+{
+    union wait status;
+    /* OPENSTEP wait4 fails for pid -1; wait3 waits for any child. */
+    if (wait3(&status, WNOHANG, NULL) > 0) got_child = 1;
+}
+static void on_done(evutil_socket_t fd, short what, void *arg)
+{
+    if (got_read && got_timer && got_child) event_base_loopexit(base, NULL);
+}
+
+int main(void)
+{
+    evutil_socket_t sv[2];
+    struct evbuffer *out;
+    struct event *rd, *tm, *sg, *done;
+    struct timeval quarter = { 0, 250000 }, tick = { 0, 50000 }, limit = { 20, 0 };
+    char line[100], formatted[64];
+    int i, n;
+
+    base = event_base_new();
+    if (!base) return 1;
+    if (strcmp(event_base_get_method(base), "select") != 0) return 2;
+    if (evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 3;
+    evutil_make_socket_nonblocking(sv[0]);
+    evutil_make_socket_nonblocking(sv[1]);
+
+    /* 40 chains exceed the kernel's 16-iovec writev limit. */
+    out = evbuffer_new();
+    memset(line, 'x', sizeof line);
+    for (i = 0; i < 40; i++) evbuffer_add_reference(out, line, sizeof line, NULL, NULL);
+    while (evbuffer_get_length(out) > 0) {
+        n = evbuffer_write(out, sv[0]);
+        if (n <= 0) return 4;
+    }
+
+    /* C99 length modifiers through the bundled formatter. */
+    evutil_snprintf(formatted, sizeof formatted, "%lld %zu %s", 1234567890123LL, (size_t)42, "ok");
+    if (strcmp(formatted, "1234567890123 42 ok") != 0) return 5;
+
+    rd = event_new(base, sv[1], EV_READ | EV_PERSIST, on_read, NULL);
+    tm = evtimer_new(base, on_timer, NULL);
+    sg = evsignal_new(base, SIGCHLD, on_child, NULL);
+    done = event_new(base, -1, EV_PERSIST, on_done, NULL);
+    event_add(rd, NULL);
+    event_add(tm, &quarter);
+    event_add(sg, NULL);
+    event_add(done, &tick);
+    if (fork() == 0) _exit(0);
+    event_base_loopexit(base, &limit);
+    event_base_dispatch(base);
+    if (!got_read) return 6;
+    if (!got_timer) return 7;
+    if (!got_child) return 8;
+    printf("libevent %s: select backend, writev of 40 chains, timer and SIGCHLD passed\n",
+        event_get_version());
+    return 0;
+}
+EOS
+"$LOCAL_ROOT/bin/gcc-4.2" -D_POSIX_SOURCE -D_NEXT_SOURCE -I/NextDeveloper/Headers/bsd \
+    -I"$LOCAL_ROOT/include" "$work/smoke.c" -o "$work/smoke" \
+    -L"$LOCAL_ROOT/lib" -levent_core
+"$work/smoke"

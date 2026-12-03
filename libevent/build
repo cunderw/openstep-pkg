@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+DESTDIR=$1
+VERSION=$2
+PATH=/usr/local/bin:$PATH
+CC=/usr/local/bin/gcc-4.2
+CFLAGS='-O2'
+# The native headers declare POSIX interfaces only under _POSIX_SOURCE,
+# and _NEXT_SOURCE keeps the BSD interfaces visible as well.
+CPPFLAGS='-D_POSIX_SOURCE -D_NEXT_SOURCE -I/NextDeveloper/Headers/bsd'
+GREP=/usr/local/bin/grep
+EGREP=/usr/local/bin/egrep
+AWK=/usr/local/bin/gawk
+CONFIG_SHELL=/usr/local/bin/ksh
+# libsys has mmap but no munmap.
+ac_cv_func_mmap=no
+export PATH CC CFLAGS CPPFLAGS GREP EGREP AWK CONFIG_SHELL ac_cv_func_mmap
+. "$PKG_BUILD_HELPERS"
+
+patch -p1 < "libevent-$VERSION-openstep.patch"
+run_configure --prefix=/usr/local \
+    --build=i386-next-openstep4 --host=i386-next-openstep4 \
+    --disable-shared --enable-static --disable-openssl \
+    --disable-thread-support --disable-debug-mode \
+    --disable-samples --disable-libevent-regress \
+    --disable-dependency-tracking
+gnumake
+gnumake install DESTDIR="$DESTDIR"
+for archive in "$DESTDIR"/usr/local/lib/*.a; do
+    /bin/ranlib "$archive"
+done
